@@ -102,8 +102,8 @@ public sealed class TradeMaterialQuoteService
             }
             : result;
 
-        // One route search capped at `cap` worlds per material and per route (null: uncapped).
-        async Task<ProcurementRouteOptimizationResult> SearchAsync(int? cap)
+        // One route search capped at `cap` worlds per material and per route.
+        async Task<ProcurementRouteOptimizationResult> SearchAsync(int cap)
         {
             // Each route search is a long synchronous pass; let an interactive host render between them.
             await MainThreadYield.Async(ct);
@@ -118,36 +118,24 @@ public sealed class TradeMaterialQuoteService
                 executionOptions: MarketAnalysisExecutionOptions.Synchronous, ct: ct);
         }
 
-        // The stop limit is advisory: when no route fits it, the cap grows one world at a time
-        // until a route fits, so a stricter limit never prices below a looser one. The uncapped
-        // search runs first. When it finds no complete route, no wider cap can: genuine
-        // shortfalls and unsupported sources fail there, and a capped over-limit quote is kept
-        // if one exists. Otherwise its fewest-stop complete route bounds the growth, and a cap
-        // reaching every listed world is the uncapped search itself, so it is not run again.
+        // The stop limit is advisory: when no route fits it, the travel tolerance chooses among
+        // every route. One search capped at every listed world caps nothing but still exports its
+        // whole complete frontier; the cheapest of those routes is the reference, and the route
+        // with the fewest stops within the tolerance's premium of it is quoted (position 11 is
+        // the cheapest itself, position 0 the fewest stops at any premium). When that search
+        // finds no complete route, nothing can: genuine shortfalls and unsupported sources fail
+        // there, and a capped over-limit quote is kept if one exists. When the limit already
+        // reaches every listed world, the capped search was that search.
         async Task<TradeMaterialQuoteResult> PriceOverLimitAsync(TradeMaterialQuoteResult capped)
         {
-            var uncappedSearch = await SearchAsync(null);
-            var uncapped = Build(uncappedSearch, purchases, policy, now);
-            if (!uncapped.IsComplete)
+            var everyWorld = CountMarketWorlds(input);
+            if (everyWorld <= limit)
             {
-                return capped.IsComplete ? capped : uncapped;
+                return capped;
             }
 
-            var fewestStops = uncappedSearch.Decision!.ToleranceSelections
-                .Concat(uncappedSearch.Decision.BoundedRouteSelections)
-                .Where(IsCompleteSelection)
-                .Min(selection => selection.WorldStops);
-            var lastDistinctCap = Math.Min(fewestStops, CountMarketWorlds(input) - 1);
-            for (var cap = limit + 1; cap <= lastDistinctCap; cap++)
-            {
-                var attempt = BuildCore(await SearchAsync(cap), purchases, policy, now, selectionCap: cap);
-                if (attempt.IsComplete && attempt.Quote!.WorldStops <= cap)
-                {
-                    return attempt;
-                }
-            }
-
-            return uncapped;
+            var wide = BuildCore(await SearchAsync(everyWorld), purchases, policy, now, selectionCap: everyWorld);
+            return wide.IsComplete || !capped.IsComplete ? wide : capped;
         }
     }
 

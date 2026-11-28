@@ -97,6 +97,187 @@ public static class MarketCoverageBuilder
     }
 
     /// <summary>
+    /// The fewer-worlds-versus-gil frontier of covering splits: for each world count from 2 up to
+    /// <paramref name="maxWorlds"/> (every market world when null), the cheapest covering split
+    /// found on that many worlds, buying whole listings cheapest first within the chosen worlds.
+    /// Choosing the best set of k worlds is combinatorial, so three heuristics propose sets and
+    /// the cheapest per count wins: the cheapest-listings-first walk capped at k worlds; backward
+    /// elimination from the uncapped walk's worlds, dropping the world whose loss costs least;
+    /// and forward selection, adding the world that covers the most for the least, which reaches
+    /// small counts the cheapest listings alone cannot cover. A count that costs no less than a
+    /// smaller one is dominated and omitted. Never default-eligible. Each heuristic is quadratic
+    /// in the item's market worlds at worst, with one listing pass per evaluation.
+    /// </summary>
+    public static IReadOnlyList<MarketCoverageOption> BuildWorldCountSplits(
+        DetailedShoppingPlan plan,
+        int? maxWorlds,
+        MarketCoverageQualityPolicy qualityPolicy = MarketCoverageQualityPolicy.NqOrHq)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        var quantity = plan.QuantityNeeded;
+        if (quantity <= 0 || maxWorlds is < 2)
+        {
+            return [];
+        }
+
+        var listings = EnumerateMarketListings(plan, qualityPolicy);
+        var worldIndex = new Dictionary<(string DataCenter, string WorldName), int>();
+        var worldOf = new int[listings.Count];
+        for (var index = 0; index < listings.Count; index++)
+        {
+            var key = (listings[index].DataCenter, listings[index].WorldName);
+            if (!worldIndex.TryGetValue(key, out var world))
+            {
+                world = worldIndex.Count;
+                worldIndex.Add(key, world);
+            }
+            worldOf[index] = world;
+        }
+
+        var worldCount = worldIndex.Count;
+        var limit = Math.Min(maxWorlds ?? worldCount, worldCount);
+        if (limit < 2)
+        {
+            return [];
+        }
+
+        // Cheapest-first whole listings over the allowed worlds, at most `cap` of them in use.
+        // Cash is what every bought listing costs; `remaining` is what is still uncovered.
+        (decimal Cash, int Remaining, int Used, bool[] UsedSet) Evaluate(bool[] allowed, int? cap)
+        {
+            var usedSet = new bool[worldCount];
+            var used = 0;
+            var remaining = quantity;
+            decimal cash = 0;
+            for (var index = 0; index < listings.Count && remaining > 0; index++)
+            {
+                var world = worldOf[index];
+                if (!allowed[world] || !usedSet[world] && cap is { } stops && used >= stops)
+                {
+                    continue;
+                }
+
+                if (!usedSet[world])
+                {
+                    usedSet[world] = true;
+                    used++;
+                }
+                cash += listings[index].QuantityAvailable * listings[index].PricePerUnit;
+                remaining -= Math.Min(remaining, listings[index].QuantityAvailable);
+            }
+            return (cash, remaining, used, usedSet);
+        }
+
+        var best = new (decimal Cash, bool[] Worlds)?[limit + 1];
+        void Consider((decimal Cash, int Remaining, int Used, bool[] UsedSet) result)
+        {
+            if (result.Remaining <= 0 && result.Used is >= 2 && result.Used <= limit &&
+                (best[result.Used] is not { } current || result.Cash < current.Cash))
+            {
+                best[result.Used] = (result.Cash, result.UsedSet);
+            }
+        }
+
+        var everyWorld = Enumerable.Repeat(true, worldCount).ToArray();
+        var uncapped = Evaluate(everyWorld, cap: null);
+        if (uncapped.Remaining > 0)
+        {
+            return [];
+        }
+
+        // 1. The walk capped at k worlds; past the uncapped walk's world count it no longer changes.
+        for (var cap = 2; cap <= Math.Min(limit, uncapped.Used); cap++)
+        {
+            Consider(Evaluate(everyWorld, cap));
+        }
+
+        // 2. Backward elimination from the uncapped walk's worlds.
+        var kept = (bool[])uncapped.UsedSet.Clone();
+        Consider(uncapped);
+        while (kept.Count(value => value) > 2)
+        {
+            (decimal Cash, int Remaining, int Used, bool[] UsedSet)? cheapestDrop = null;
+            for (var world = 0; world < worldCount; world++)
+            {
+                if (!kept[world])
+                {
+                    continue;
+                }
+
+                kept[world] = false;
+                var result = Evaluate(kept, cap: null);
+                kept[world] = true;
+                if (result.Remaining <= 0 && (cheapestDrop is not { } drop || result.Cash < drop.Cash))
+                {
+                    cheapestDrop = result;
+                }
+            }
+
+            if (cheapestDrop is not { } next)
+            {
+                break;
+            }
+            Consider(next);
+            kept = next.UsedSet;
+        }
+
+        // 3. Forward selection: uncovered units are charged above the dearest listing, so each step
+        // adds the world that covers most for least until the split covers, then keeps adding
+        // the world that lowers its cost most.
+        var penalty = listings.Max(listing => listing.PricePerUnit) + 1;
+        var chosen = new bool[worldCount];
+        var bestScore = quantity * penalty;
+        for (var step = 0; step < limit; step++)
+        {
+            (int World, decimal Score, (decimal Cash, int Remaining, int Used, bool[] UsedSet) Result)? pick = null;
+            for (var world = 0; world < worldCount; world++)
+            {
+                if (chosen[world])
+                {
+                    continue;
+                }
+
+                chosen[world] = true;
+                var result = Evaluate(chosen, cap: null);
+                chosen[world] = false;
+                var score = result.Cash + result.Remaining * penalty;
+                if (pick is not { } current || score < current.Score)
+                {
+                    pick = (world, score, result);
+                }
+            }
+
+            if (pick is not { } add || add.Score >= bestScore)
+            {
+                break;
+            }
+            chosen[add.World] = true;
+            bestScore = add.Score;
+            Consider(add.Result);
+        }
+
+        var options = new List<MarketCoverageOption>();
+        var cheapestSoFar = decimal.MaxValue;
+        for (var count = 2; count <= limit; count++)
+        {
+            if (best[count] is not { } entry || entry.Cash >= cheapestSoFar)
+            {
+                continue;
+            }
+
+            cheapestSoFar = entry.Cash;
+            var selected = Walk(
+                listings.Where((_, index) => entry.Worlds[worldOf[index]]).ToList(),
+                quantity,
+                maxWorlds: null,
+                out _);
+            var tier = count <= WideWorldCap ? MarketCoverageTier.WideSplit : MarketCoverageTier.CheapestObserved;
+            options.Add(CreateOption(plan, tier, qualityPolicy, isDefaultEligible: false, selected));
+        }
+        return options;
+    }
+
+    /// <summary>
     /// Buys the plan's quantity from listings priced strictly below <paramref name="priceCeiling"/>
     /// on at most <paramref name="maxWorlds"/> worlds, whole listings cheapest first, leaving the
     /// rest to a source priced at the ceiling (an NPC vendor, or commissioning the units). The

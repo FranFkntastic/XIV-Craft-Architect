@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 using FFXIV_Craft_Architect.Core.Models;
 using FFXIV_Craft_Architect.Core.Services.Interfaces;
 using Microsoft.Extensions.Logging;
@@ -1144,6 +1146,14 @@ public class MarketShoppingService
                             part.Listings.Sum(listing => listing.Quantity) >= part.QuantityToBuy)));
             }
 
+            if (includeSplitPurchases)
+            {
+                var frontier = MarketCoverageBuilder.BuildWorldCountSplits(plan, maxWorldsPerItem)
+                    .Select(coverage => CreateCoveragePurchaseCandidate(plan, coverage))
+                    .ToList();
+                coveragePurchases.AddRange(SelectFrontierCandidates(coveragePurchases, frontier, maxWorldsPerItem));
+            }
+
             return coveragePurchases
                 .OrderBy(candidate => candidate.GilCost)
                 .ThenBy(candidate => candidate.Worlds.Count)
@@ -1325,8 +1335,24 @@ public class MarketShoppingService
             }
         }
 
+        // Per-world-count sets from the cheapest HQ listings give the travel tolerance options
+        // between the single-world, pair and every-world sets above. They don't depend on the
+        // route so far, so they are built once per plan rather than per route state.
+        var seededKeys = worldSets.Keys.ToHashSet(StringComparer.Ordinal);
+        foreach (var hqSplit in GetQualityWorldCountSplits(plan, worlds, maxWorldsPerItem))
+        {
+            if (!AddWorldSet(worlds.Where(world => hqSplit.Worlds.Any(selected =>
+                    string.Equals(selected.DataCenter, world.DataCenter, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(selected.WorldName, world.WorldName, StringComparison.OrdinalIgnoreCase)))))
+            {
+                break;
+            }
+        }
+        var frontierKeys = worldSets.Keys.Where(key => !seededKeys.Contains(key)).ToHashSet(StringComparer.Ordinal);
+
         var candidates = new List<MarketPurchaseCandidate>();
-        foreach (var worldSet in worldSets.Values)
+        var frontierCandidates = new List<MarketPurchaseCandidate>();
+        foreach (var (worldSetKey, worldSet) in worldSets)
         {
             budget?.CheckCancellation();
             var available = worldSet
@@ -1365,17 +1391,19 @@ public class MarketShoppingService
                         world));
             }
 
-            candidates.Add(new MarketPurchaseCandidate(ToLongSaturating(coverage.CashOutCost), keys)
-            {
-                ItemId = plan.ItemId,
-                ItemName = plan.Name,
-                QuantityNeeded = plan.QuantityNeeded,
-                QuantityFulfilled = plan.QuantityNeeded,
-                MarketEvidencePenalty = evidencePenalty,
-                Coverage = coverage
-            });
+            (frontierKeys.Contains(worldSetKey) ? frontierCandidates : candidates).Add(
+                new MarketPurchaseCandidate(ToLongSaturating(coverage.CashOutCost), keys)
+                {
+                    ItemId = plan.ItemId,
+                    ItemName = plan.Name,
+                    QuantityNeeded = plan.QuantityNeeded,
+                    QuantityFulfilled = plan.QuantityNeeded,
+                    MarketEvidencePenalty = evidencePenalty,
+                    Coverage = coverage
+                });
         }
 
+        candidates.AddRange(SelectFrontierCandidates(candidates, frontierCandidates, maxWorldsPerItem));
         return candidates
             .GroupBy(candidate => string.Join('|', candidate.Worlds
                 .OrderBy(world => world.DataCenter)
@@ -1384,6 +1412,61 @@ public class MarketShoppingService
             .Select(group => group.OrderBy(candidate => candidate.GilCost).First())
             .OrderBy(candidate => candidate.GilCost)
             .ThenBy(candidate => candidate.Worlds.Count)
+            .ToList();
+    }
+
+    private static readonly ConditionalWeakTable<DetailedShoppingPlan, Tuple<int?, IReadOnlyList<MarketCoverageOption>>>
+        QualityWorldCountSplits = new();
+
+    private static IReadOnlyList<MarketCoverageOption> GetQualityWorldCountSplits(
+        DetailedShoppingPlan plan,
+        List<WorldShoppingSummary> worlds,
+        int? maxWorldsPerItem)
+    {
+        if (QualityWorldCountSplits.TryGetValue(plan, out var cached) && cached.Item1 == maxWorldsPerItem)
+        {
+            return cached.Item2;
+        }
+
+        var splits = MarketCoverageBuilder.BuildWorldCountSplits(
+            new DetailedShoppingPlan
+            {
+                ItemId = plan.ItemId,
+                Name = plan.Name,
+                QuantityNeeded = plan.HqQuantityNeeded,
+                WorldOptions = worlds
+            },
+            maxWorldsPerItem,
+            MarketCoverageQualityPolicy.HqOnly);
+        QualityWorldCountSplits.AddOrUpdate(plan, Tuple.Create(maxWorldsPerItem, splits));
+        return splits;
+    }
+
+    /// <summary>
+    /// The per-world-count candidates worth adding: on a world set no other candidate uses, and
+    /// not dominated by one of them (as few worlds and as little gil). Whole listings make the
+    /// cheapest-listings-first walk overbuy, so a frontier split can be cheaper than the cheapest
+    /// existing candidate, or cover on fewer worlds than the fewest; such a split is kept, so the
+    /// "Lowest cost" and "Fewest stops" ends move only to a strictly better route.
+    /// </summary>
+    private static List<MarketPurchaseCandidate> SelectFrontierCandidates(
+        IReadOnlyList<MarketPurchaseCandidate> existing,
+        IEnumerable<MarketPurchaseCandidate> frontier,
+        int? maxWorldsPerItem)
+    {
+        static string WorldSetKey(MarketPurchaseCandidate candidate) => string.Join('|', candidate.Worlds
+            .Select(world => $"{world.DataCenter}:{world.WorldName}".ToUpperInvariant())
+            .Order(StringComparer.Ordinal));
+
+        var reference = existing
+            .Where(candidate => candidate.IsFullyFulfilled)
+            .Where(candidate => maxWorldsPerItem is not { } cap || candidate.Worlds.Count <= cap)
+            .ToList();
+        var seen = existing.Select(WorldSetKey).ToHashSet(StringComparer.Ordinal);
+        return frontier
+            .Where(candidate => !reference.Any(other =>
+                other.Worlds.Count <= candidate.Worlds.Count && other.GilCost <= candidate.GilCost))
+            .Where(candidate => seen.Add(WorldSetKey(candidate)))
             .ToList();
     }
 
