@@ -189,16 +189,6 @@ public sealed partial class CompanyHubClient(
         await EnsureHubSuccessAsync(response, cancellationToken);
     }
 
-    public async Task ClaimAsync(string companyId, string commissionId, CancellationToken cancellationToken = default)
-    {
-        using var response = await SendAsync(
-            HttpMethod.Post,
-            $"trade/v1/companies/{Uri.EscapeDataString(companyId)}/commissions/{Uri.EscapeDataString(commissionId)}/claim",
-            null,
-            cancellationToken);
-        response.EnsureSuccessStatusCode();
-    }
-
     public async Task UpdateThemeAsync(
         string companyId,
         long expectedProfileRevision,

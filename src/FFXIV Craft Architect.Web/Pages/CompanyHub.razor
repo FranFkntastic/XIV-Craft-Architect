@@ -231,11 +231,7 @@ else
                     }
                     <div class="detail-actions">
                         <button class="button quiet" type="button" @onclick="CloseCommission">Close</button>
-                        @if (_confirmingClaim)
-                        {
-                            <button class="button quiet" type="button" @onclick="() => _confirmingClaim = false">Cancel claim</button><button class="button primary" type="button" disabled="@_saving" @onclick="ClaimAsync">Confirm claim</button>
-                        }
-                        else if (IsAssignment(_selectedCommission))
+                        @if (IsAssignment(_selectedCommission))
                         {
                             @if (!string.IsNullOrWhiteSpace(_selectedCommission.SheetUrl))
                             {
@@ -265,7 +261,7 @@ else
                                 <button class="button quiet" type="button" disabled="@_saving" @onclick="RecordDeliveryHandoffAsync">Sent for review</button>
                             }
                         }
-                        else
+                        else if (!string.IsNullOrWhiteSpace(_selectedCommission.SheetUrl))
                         {
                             <button class="button primary" type="button" @onclick="BeginClaim">Claim commission</button>
                         }
@@ -344,7 +340,6 @@ else
     private bool _showArchive;
     private bool _detailsOpen;
     private bool _saving;
-    private bool _confirmingClaim;
     private bool _confirmingSettlement;
     private string? _settlementNote;
     private bool _scrollToLinkedCommission;
@@ -468,7 +463,6 @@ else
     {
         _selectedCommission = commission;
         ResetProgressDraft(commission);
-        _confirmingClaim = false;
         CancelSettlementConfirmation();
         if (!IsAssignment(commission) || commission.UnreadCommissionerUpdate == null)
         {
@@ -495,7 +489,7 @@ else
             Snackbar.Add(exception.Message, Severity.Warning);
         }
     }
-    private void CloseCommission() { _selectedCommission = null; _progressDraft.Clear(); _confirmingClaim = false; CancelSettlementConfirmation(); }
+    private void CloseCommission() { _selectedCommission = null; _progressDraft.Clear(); CancelSettlementConfirmation(); }
 
     private async Task PublishThemeAsync()
     {
@@ -599,44 +593,18 @@ else
     }
 
     // Members claim on the commission sheet, where the claim names a Lodestone
-    // character and the signed-in account is the authority. A host that does not send
-    // the sheet URL yet still takes the in-page claim.
+    // character and the signed-in account is the authority. A commission without a
+    // sheet URL offers no claim action, because the claim needs that character.
     private void BeginClaim()
     {
         if (string.IsNullOrWhiteSpace(_selectedCommission?.SheetUrl))
         {
-            _confirmingClaim = true;
             return;
         }
         var sheetUrl = _selectedCommission.SheetUrl;
         Navigation.NavigateTo(
             $"{sheetUrl}{(sheetUrl.Contains('?') ? "&" : "?")}claim=account",
             forceLoad: true);
-    }
-
-    private async Task ClaimAsync()
-    {
-        var commissionId = _selectedCommission!.CommissionId;
-        _saving = true;
-        try
-        {
-            await HubClient.ClaimAsync(_hub!.CompanyId, commissionId);
-            await ReloadHubAsync(_hub.CompanyId);
-            _selectedCommission = _hub.Assignments?.FirstOrDefault(item => item.CommissionId == commissionId);
-            _confirmingClaim = false;
-            Snackbar.Add("Commission claimed.", Severity.Success);
-        }
-        catch (HttpRequestException exception)
-        {
-            await ReloadHubAsync(_hub!.CompanyId);
-            _selectedCommission = null;
-            _confirmingClaim = false;
-            Snackbar.Add(exception.StatusCode == HttpStatusCode.Conflict ? "Another crafter claimed this commission first." : "The commission could not be claimed.", Severity.Warning);
-        }
-        finally
-        {
-            _saving = false;
-        }
     }
 
     private async Task ReportProgressAsync() => await RunParticipantActionAsync(
