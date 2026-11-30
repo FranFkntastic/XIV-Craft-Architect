@@ -12,6 +12,7 @@
         CompanyWorkforceRelationship.Crafter => "Member · Crafter",
         CompanyWorkforceRelationship.Requested => "Requested",
         CompanyWorkforceRelationship.Invited => "Invited",
+        CompanyWorkforceRelationship.NoAccount => "No account",
         _ => "Freelancer"
     };
 
@@ -23,6 +24,7 @@
     {
         CompanyWorkforceRelationship.Owner or CompanyWorkforceRelationship.Operator or CompanyWorkforceRelationship.Crafter => "is-member",
         CompanyWorkforceRelationship.Requested or CompanyWorkforceRelationship.Invited => "is-pending",
+        CompanyWorkforceRelationship.NoAccount => "is-none",
         _ => "is-contractor"
     };
 }

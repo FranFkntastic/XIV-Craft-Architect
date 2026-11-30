@@ -47,39 +47,29 @@
             }
         </section>
 
-        <section class="workforce-drawer-section">
-            <h3>Connected history</h3>
-            @foreach (var recordId in Row.RecordIds)
-            {
-                <div class="workforce-list-row">
-                    <span>@RecordName(recordId)</span>
-                    <span class="workforce-row-actions">
-                        <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OnOpenRecord.InvokeAsync(recordId)">Open</button>
-                        <button type="button" class="workforce-button is-small is-quiet" disabled="@_busy" @onclick="() => DisconnectAsync(recordId)">Disconnect</button>
-                    </span>
-                </div>
-            }
-            @if (Row.RecordIds.Count == 0)
-            {
-                <span class="workforce-muted">No connected history</span>
-            }
-            @if (AvailableRecords.Count > 0)
-            {
-                <div class="workforce-inline-form">
-                    <CompactSelectField Id="workforce-member-connect"
-                                        Label="Connect freelancer record"
-                                        Value="@(_connectRecordId?.ToString("D") ?? string.Empty)"
-                                        ValueChanged="SetConnectRecord"
-                                        Options="AvailableRecordOptions" />
-                    <button type="button"
-                            class="workforce-button"
-                            disabled="@(_busy || !_connectRecordId.HasValue)"
-                            @onclick="() => ConnectAsync(member)">
-                        Connect
-                    </button>
-                </div>
-            }
-        </section>
+        <WorkforceApprovalList CompanyId="@CompanyId"
+                               Approvals="Row.Approvals"
+                               Unavailable="@(!ApprovalsKnown)"
+                               LocationFor="LocationFor"
+                               OpenableRecordIds="OpenableRecordIds"
+                               OnOpenRecord="OnOpenRecord"
+                               OnChanged="OnChanged" />
+
+        @if (UnapprovedRecordIds.Count > 0)
+        {
+            <section class="workforce-drawer-section">
+                <h3>Connected history</h3>
+                @foreach (var recordId in UnapprovedRecordIds)
+                {
+                    <div class="workforce-list-row">
+                        <span>@RecordName(recordId)</span>
+                        <span class="workforce-row-actions">
+                            <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OnOpenRecord.InvokeAsync(recordId)">Open</button>
+                        </span>
+                    </div>
+                }
+            </section>
+        }
 
         <section class="workforce-drawer-section">
             <h3>Current work</h3>
@@ -160,7 +150,10 @@
     [Parameter, EditorRequired] public string CompanyId { get; set; } = string.Empty;
     [Parameter] public string ViewerRole { get; set; } = string.Empty;
     [Parameter] public CompanyWorkforceRow? Row { get; set; }
-    [Parameter] public IReadOnlyList<LegacyCrafterCandidate> AvailableRecords { get; set; } = [];
+    // False when the company's character approvals could not be loaded.
+    [Parameter] public bool ApprovalsKnown { get; set; } = true;
+    [Parameter] public Func<CompanyCharacterApprovalView, string?>? LocationFor { get; set; }
+    [Parameter] public IReadOnlySet<Guid>? OpenableRecordIds { get; set; }
     [Parameter] public IReadOnlyDictionary<Guid, string> RecordNames { get; set; } = new Dictionary<Guid, string>();
     [Parameter] public EventCallback OnClose { get; set; }
     [Parameter] public EventCallback OnChanged { get; set; }
@@ -175,7 +168,6 @@
 
     private Guid? _rowAccountId;
     private string? _roleDraft;
-    private Guid? _connectRecordId;
     private string? _revokeReason;
     private PendingConfirm _confirm;
     private bool _busy;
@@ -192,12 +184,10 @@
 
     private string RoleDraft => _roleDraft ?? Row?.Member?.Role ?? "crafter";
 
-    private IReadOnlyList<CompactSelectOption> AvailableRecordOptions =>
-        new[] { new CompactSelectOption(string.Empty, "Choose record") }
-            .Concat(AvailableRecords.Select(record => new CompactSelectOption(
-                record.LegacyCrafterId.ToString("D"),
-                string.IsNullOrWhiteSpace(record.WorldName) ? record.DisplayName : $"{record.DisplayName} · {record.WorldName}")))
-            .ToArray();
+    // Records folded in by a legacy binding rather than an approval.
+    private IReadOnlyList<Guid> UnapprovedRecordIds => Row == null
+        ? []
+        : Row.RecordIds.Where(recordId => Row.Approvals.All(approval => approval.CrafterId != recordId)).ToArray();
 
     protected override void OnParametersSet()
     {
@@ -205,7 +195,6 @@
         {
             _rowAccountId = Row?.AccountProfileId;
             _roleDraft = null;
-            _connectRecordId = null;
             CancelConfirm();
         }
     }
@@ -223,9 +212,6 @@
         "operator" => "Operator",
         _ => "Crafter"
     };
-
-    private void SetConnectRecord(string value) =>
-        _connectRecordId = Guid.TryParse(value, out var id) ? id : null;
 
     private void CancelConfirm()
     {
@@ -285,28 +271,6 @@
         {
             _roleDraft = null;
             Snackbar.Add($"{member.DisplayName} is now {FormatRole(role).ToLowerInvariant()}.", Severity.Success);
-        }
-    }
-
-    private async Task ConnectAsync(CompanyMember member)
-    {
-        if (_connectRecordId is not { } recordId)
-        {
-            return;
-        }
-
-        if (await RunAsync(() => HubClient.ConnectLegacyCrafterAsync(CompanyId, recordId, member.AccountProfileId)))
-        {
-            _connectRecordId = null;
-            Snackbar.Add("Freelancer record connected.", Severity.Success);
-        }
-    }
-
-    private async Task DisconnectAsync(Guid recordId)
-    {
-        if (await RunAsync(() => HubClient.DisconnectLegacyCrafterAsync(CompanyId, recordId)))
-        {
-            Snackbar.Add("Freelancer record disconnected.", Severity.Success);
         }
     }
 
