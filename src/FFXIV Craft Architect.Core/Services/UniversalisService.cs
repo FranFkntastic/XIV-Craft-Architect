@@ -33,6 +33,9 @@ public class UniversalisService : IUniversalisService
             new HttpClient(new UniversalisSlimFieldsHandler(httpClient), disposeHandler: true),
             options: new UniversalisBulkClientOptions
             {
+                // Slim-fields responses are about a third of the full payload, so 50-item
+                // chunks still answer well inside the 5 s attempt timeout.
+                ChunkSize = 50,
                 MaxConcurrentRequests = 6,
                 MaxAttemptsPerChunk = 3,
                 AttemptTimeout = TimeSpan.FromSeconds(5),

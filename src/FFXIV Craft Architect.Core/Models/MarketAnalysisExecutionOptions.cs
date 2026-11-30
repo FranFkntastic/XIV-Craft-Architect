@@ -20,6 +20,12 @@ public sealed class MarketAnalysisExecutionOptions
 
     public int MaxSplitSeedEvaluations { get; init; } = 250_000;
 
+    /// <summary>
+    /// False skips the bulk-value lens ranks and the scope price bands, for callers that only
+    /// project the minimum-upfront-cost plan and read nothing else from the analysis.
+    /// </summary>
+    public bool IncludeSecondaryLensesAndBands { get; init; } = true;
+
     public bool ShouldYieldAfterItem(int completedItems)
     {
         return YieldEveryItems > 0 &&

@@ -26,6 +26,8 @@ public class GarlandService : IGarlandService
     // Cache for zone names to avoid repeated API calls
     private static readonly ConcurrentDictionary<int, string> _zoneNameCache = new();
     private readonly ConcurrentDictionary<int, Task<GarlandItem?>> _itemCache = new();
+    // Bounds concurrent item fetches to garlandtools.org on cache misses; cache hits never wait on it.
+    private readonly SemaphoreSlim _fetchGate = new(6, 6);
 
     public GarlandService(HttpClient httpClient, ILogger<GarlandService>? logger = null)
     {
@@ -138,26 +140,51 @@ public class GarlandService : IGarlandService
     {
         // Item data is static per game patch. Fetch once per process and share
         // in-flight tasks so concurrent and repeat callers never duplicate fetches.
-        if (_itemCache.TryGetValue(itemId, out var cached))
+        // The shared fetch never takes a caller's token: one caller cancelling must not fail the
+        // fetch every other caller is awaiting. Each caller stops waiting on its own token.
+        while (true)
         {
-            return await cached;
-        }
+            if (_itemCache.TryGetValue(itemId, out var cached))
+            {
+                return await cached.WaitAsync(ct);
+            }
 
-        var fetchTask = FetchItemAsync(itemId, ct);
-        if (!_itemCache.TryAdd(itemId, fetchTask))
-        {
-            return await _itemCache[itemId];
+            ct.ThrowIfCancellationRequested();
+            var shared = new TaskCompletionSource<GarlandItem?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_itemCache.TryAdd(itemId, shared.Task))
+            {
+                _ = FetchSharedItemAsync(itemId, shared);
+                return await shared.Task.WaitAsync(ct);
+            }
         }
+    }
 
+    /// <summary>
+    /// One fetch shared by every caller of an item, bounded by <see cref="_fetchGate"/>. A failed
+    /// fetch leaves the cache before its callers see the failure, so the next caller gets a fresh attempt.
+    /// </summary>
+    private async Task FetchSharedItemAsync(int itemId, TaskCompletionSource<GarlandItem?> shared)
+    {
         try
         {
-            return await fetchTask;
+            GarlandItem? item;
+            await _fetchGate.WaitAsync();
+            try
+            {
+                item = await FetchItemAsync(itemId, CancellationToken.None);
+            }
+            finally
+            {
+                _fetchGate.Release();
+            }
+
+            shared.SetResult(item);
         }
-        catch
+        catch (Exception ex)
         {
             // Never cache a failed fetch; the next caller should get a fresh attempt.
-            _itemCache.TryRemove(itemId, out _);
-            throw;
+            _itemCache.TryRemove(new KeyValuePair<int, Task<GarlandItem?>>(itemId, shared.Task));
+            shared.SetException(ex);
         }
     }
 

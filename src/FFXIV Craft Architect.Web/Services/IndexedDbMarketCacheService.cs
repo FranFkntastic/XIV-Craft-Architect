@@ -38,9 +38,21 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
     // merge on store keep that horizon; readers with a max age apply their own.
     private static readonly TimeSpan RetainedEvidenceHorizon =
         MarketEvidencePolicyDefaults.ReusableCacheMaxAge + MaintenanceInterval;
-    private const int InteractiveFetchBatchSize = 10;
+    private const int InteractiveFetchBatchSize = 50;
+
+    /// <summary>How old a stored reading may be and still lend newer world evidence to a write.</summary>
+    internal static TimeSpan RetainedEvidenceMergeHorizon => RetainedEvidenceHorizon;
     private DateTime _lastMaintenanceScheduledUtc = DateTime.MinValue;
     private int _maintenanceScheduled;
+
+    // Interactive refreshes hand their answers back at once and persist them behind the
+    // caller: entries wait here (newest per pair) until a single background flusher writes
+    // them, merged next to the store. Reads overlay this queue so a pair is never read back
+    // older than what this session already fetched.
+    private readonly ConcurrentDictionary<(int itemId, string dataCenter), CachedMarketData> _pendingPersist = new();
+    private static readonly TimeSpan PersistCoalesceWindow = TimeSpan.FromMilliseconds(150);
+    private const int PersistChunkSize = 40;
+    private int _persistFlushScheduled;
 
     public MarketCacheDecisionSnapshot? LastDecisionSnapshot { get; private set; }
 
@@ -80,6 +92,10 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
         var maxAgeSeconds = (long)(maxAge ?? _defaultMaxAge).TotalSeconds;
         var cutoffUnix = DateTimeToUnix(DateTime.UtcNow) - maxAgeSeconds;
         var key = GetKey(itemId, dataCenter);
+        if (TryGetPending(itemId, dataCenter, cutoffUnix, out var pending))
+        {
+            return pending;
+        }
 
         try
         {
@@ -132,10 +148,23 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
         var maxAgeSeconds = (long)(maxAge ?? _defaultMaxAge).TotalSeconds;
         var cutoffUnix = DateTimeToUnix(DateTime.UtcNow) - maxAgeSeconds;
         var requestsByKey = new Dictionary<string, (int itemId, string dataCenter)>();
+        var results = new Dictionary<(int itemId, string dataCenter), CachedMarketData>();
 
         foreach (var request in requests)
         {
+            // Entries still queued for persistence are newer than anything stored.
+            if (TryGetPending(request.itemId, request.dataCenter, cutoffUnix, out var pending))
+            {
+                results[request] = pending;
+                continue;
+            }
+
             requestsByKey.TryAdd(GetKey(request.itemId, request.dataCenter), request);
+        }
+
+        if (requestsByKey.Count == 0)
+        {
+            return results;
         }
 
         try
@@ -144,8 +173,6 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
                 "IndexedDB.loadMarketDataBulk",
                 requestsByKey.Keys.ToArray(),
                 cutoffUnix);
-
-            var results = new Dictionary<(int itemId, string dataCenter), CachedMarketData>();
 
             foreach (var entry in entries ?? new List<IndexedDbMarketCacheEntry>())
             {
@@ -177,16 +204,16 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
 
             _logger?.LogDebug(
                 "[IndexedDbMarketCache] Bulk checked {Checked}, Hits {Hits}, Missing {Missing}",
-                requestsByKey.Count,
+                requests.Count,
                 results.Count,
-                requestsByKey.Count - results.Count);
+                requests.Count - results.Count);
 
             return results;
         }
         catch (Exception ex)
         {
             _logger?.LogError(ex, "[IndexedDbMarketCache] Error getting bulk cached data");
-            return new Dictionary<(int itemId, string dataCenter), CachedMarketData>();
+            return results;
         }
     }
 
@@ -195,6 +222,11 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
         var maxAgeSeconds = (long)(maxAge ?? _defaultMaxAge).TotalSeconds;
         var cutoffUnix = DateTimeToUnix(DateTime.UtcNow) - maxAgeSeconds;
         var key = GetKey(itemId, dataCenter);
+        var retainedCutoffUnix = DateTimeToUnix(DateTime.UtcNow) - (long)RetainedEvidenceHorizon.TotalSeconds;
+        if (TryGetPending(itemId, dataCenter, retainedCutoffUnix, out var pending))
+        {
+            return (pending, pending.FetchedAtUnix <= cutoffUnix);
+        }
 
         try
         {
@@ -243,6 +275,9 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
         var key = GetKey(itemId, dataCenter);
         var (retained, _) = await GetWithStaleAsync(itemId, dataCenter);
         data = MarketEvidenceCacheMerger.PreferNewestWorldEvidence(retained, data);
+        // A queued write of an older fetch would land after this one and roll it back; the
+        // merge above already folded its newer worlds in.
+        _pendingPersist.TryRemove((itemId, dataCenter), out _);
         var age = data.Age;
 
         _logger?.LogDebug("[IndexedDbMarketCache] Storing {ItemId}@{DataCenter} with FetchedAtUnix={FetchedAt} (age={Age:F1}min)",
@@ -291,20 +326,25 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
         var cutoffUnix = DateTimeToUnix(DateTime.UtcNow) - maxAgeSeconds;
         var requestsByKey = new Dictionary<string, (int itemId, string dataCenter)>();
 
+        var freshKeys = new HashSet<string>();
         foreach (var request in requests)
         {
+            if (IsPendingFresh(request, cutoffUnix))
+            {
+                freshKeys.Add(GetKey(request.itemId, request.dataCenter));
+                continue;
+            }
+
             requestsByKey.TryAdd(GetKey(request.itemId, request.dataCenter), request);
         }
 
         try
         {
-            var entries = await _jsRuntime.InvokeAsync<List<IndexedDbMarketCacheFreshness>>(
+            List<IndexedDbMarketCacheFreshness>? entries = requestsByKey.Count == 0 ? [] : await _jsRuntime.InvokeAsync<List<IndexedDbMarketCacheFreshness>>(
                 "IndexedDB.getMarketDataFreshness",
                 // Cast to object so the keys are passed as one argument; a bare
                 // string[] would covariantly bind as the params array itself.
                 (object)requestsByKey.Keys.ToArray());
-
-            var freshKeys = new HashSet<string>();
 
             foreach (var entry in entries ?? new List<IndexedDbMarketCacheFreshness>())
             {
@@ -336,7 +376,8 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
         catch (Exception ex)
         {
             _logger?.LogError(ex, "[IndexedDbMarketCache] Error checking bulk cache state");
-            missing.AddRange(requests);
+            missing.Clear();
+            missing.AddRange(requests.Where(request => !freshKeys.Contains(GetKey(request.itemId, request.dataCenter))));
         }
 
         return missing;
@@ -631,6 +672,9 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
 
     private async Task RunMaintenanceAsync(bool refreshRequestedPairs)
     {
+        // Runs under the populate gate: persist queued entries first so the sweep and size
+        // limits see them, and a sweep never races a queued write of the same pair.
+        await FlushPendingPersistCoreAsync();
         if (!refreshRequestedPairs)
         {
             var cleaned = await CleanupStaleAsync(MarketEvidencePolicyDefaults.RetainedCacheMaxAge);
@@ -668,68 +712,29 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
         }
     }
 
-    private async Task<bool> SetManyAsync(IReadOnlyCollection<(int itemId, string dataCenter, CachedMarketData data)> entries) =>
-        (await StoreManyAsync(entries)).Saved;
-
-    /// <summary>Merges each entry with its retained reading and stores the batch; returns what was stored.</summary>
-    private async Task<(bool Saved, List<CachedMarketData> Data)> StoreManyAsync(
-        IReadOnlyCollection<(int itemId, string dataCenter, CachedMarketData data)> entries)
+    /// <summary>
+    /// Stores a batch, each entry merged with its retained reading (newest evidence per world)
+    /// inside the same IndexedDB transaction that writes it, so nothing is read back across interop.
+    /// </summary>
+    private async Task<bool> SetManyAsync(IReadOnlyCollection<(int itemId, string dataCenter, CachedMarketData data)> entries)
     {
         if (entries.Count == 0)
         {
-            return (true, []);
-        }
-
-        // One bulk read fetches every retained entry up front; merging per entry
-        // with single reads would cost one JS interop round trip per pair.
-        var requestsByKey = new Dictionary<string, (int itemId, string dataCenter)>();
-        foreach (var entry in entries)
-        {
-            requestsByKey.TryAdd(GetKey(entry.itemId, entry.dataCenter), (entry.itemId, entry.dataCenter));
-        }
-
-        var retainedByKey = new Dictionary<string, IndexedDbMarketCacheEntry>();
-        try
-        {
-            var retainedEntries = await _jsRuntime.InvokeAsync<List<IndexedDbMarketCacheEntry>>(
-                "IndexedDB.loadMarketDataBulk",
-                requestsByKey.Keys.ToArray(),
-                DateTimeToUnix(DateTime.UtcNow) - (long)RetainedEvidenceHorizon.TotalSeconds);
-            foreach (var retained in retainedEntries ?? new List<IndexedDbMarketCacheEntry>())
-            {
-                var key = string.IsNullOrWhiteSpace(retained.Key)
-                    ? GetKey(retained.ItemId, retained.DataCenter)
-                    : retained.Key;
-                retainedByKey[key] = retained;
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger?.LogError(ex, "[IndexedDbMarketCache] Error loading retained entries before batch store");
+            return true;
         }
 
         var batchEntries = new List<IndexedDbMarketCacheBatchEntry>(entries.Count);
-        var stored = new List<CachedMarketData>(entries.Count);
         foreach (var entry in entries)
         {
             var key = GetKey(entry.itemId, entry.dataCenter);
-            CachedMarketData? retained = null;
-            if (retainedByKey.TryGetValue(key, out var retainedEntry))
+            var data = WithOwnWorlds(entry.data);
+            // A queued, not yet written fetch of this pair is newer than the stored reading:
+            // fold its newer worlds in here, and this write supersedes the queued one.
+            if (_pendingPersist.TryRemove((entry.itemId, entry.dataCenter), out var pending))
             {
-                retained = new CachedMarketData
-                {
-                    ItemId = entry.itemId,
-                    DataCenter = entry.dataCenter,
-                    FetchedAtUnix = retainedEntry.FetchedAtUnix,
-                    LastUploadTimeUnixMilliseconds = retainedEntry.LastUploadTimeUnixMilliseconds,
-                    DCAveragePrice = retainedEntry.DcAvgPrice,
-                    HQAveragePrice = retainedEntry.HqAvgPrice,
-                    Worlds = retainedEntry.Worlds ?? new List<CachedWorldData>()
-                };
+                data = MarketEvidenceCacheMerger.PreferNewestWorldEvidence(pending, data);
             }
 
-            var data = MarketEvidenceCacheMerger.PreferNewestWorldEvidence(retained, entry.data);
-            stored.Add(data);
             batchEntries.Add(new IndexedDbMarketCacheBatchEntry
             {
                 Key = key,
@@ -749,22 +754,25 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
 
         try
         {
-            await _jsRuntime.InvokeVoidAsync("IndexedDB.saveMarketDataBatch", batchEntries);
+            await _jsRuntime.InvokeVoidAsync(
+                "IndexedDB.mergeAndSaveMarketDataBatch",
+                batchEntries,
+                DateTimeToUnix(DateTime.UtcNow) - (long)RetainedEvidenceHorizon.TotalSeconds);
             _logger?.LogDebug("[IndexedDbMarketCache] Stored market data batch with {Count} entries", entries.Count);
-            return (true, stored);
+            return true;
         }
         catch (Exception ex)
         {
             _logger?.LogError(ex, "[IndexedDbMarketCache] Error storing market data batch with {Count} entries", entries.Count);
-            return (false, stored);
+            return false;
         }
     }
 
     /// <summary>
-    /// Refetches exactly <paramref name="pairs"/> through the interactive Universalis client.
-    /// Each batch of up to ten items is stored as soon as it lands, with the same merge as
-    /// <see cref="RefreshRequestedAsync"/>; the populate gate is held only while storing, so a
-    /// slow answer never holds up other cache users.
+    /// Refetches exactly <paramref name="pairs"/> through the interactive Universalis client and
+    /// returns the answers as soon as they land. Persisting them (with the same newest-world
+    /// merge as <see cref="RefreshRequestedAsync"/>, done next to the store) is queued behind the
+    /// caller, so the page never waits on IndexedDB; reads overlay the queue until it is written.
     /// </summary>
     public async Task<MarketPairRefreshResult> RefreshPairsAsync(
         IReadOnlyCollection<(int itemId, string dataCenter)> pairs,
@@ -816,35 +824,165 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
                 return;
             }
 
-            var entries = fetched
-                .Select(entry => (entry.Key, batch.dataCenter,
-                    ConvertUniversalisResponseToCachedData(entry.Key, batch.dataCenter, entry.Value, worldData)))
-                .ToList();
-            await _populateSemaphore.WaitAsync(ct);
-            try
+            foreach (var (itemId, response) in fetched)
             {
-                var (saved, data) = await StoreManyAsync(entries);
-                foreach (var entry in data)
-                {
-                    stored[(entry.ItemId, batch.dataCenter)] = entry;
-                }
-
-                if (!saved)
-                {
-                    _logger?.LogWarning(
-                        "[IndexedDbMarketCache] Fetched {Count} items from {DataCenter} but could not store them; they price this page only",
-                        data.Count,
-                        batch.dataCenter);
-                }
-            }
-            finally
-            {
-                _populateSemaphore.Release();
+                var data = ConvertUniversalisResponseToCachedData(itemId, batch.dataCenter, response, worldData);
+                stored[(itemId, batch.dataCenter)] = data;
+                EnqueuePersist(itemId, batch.dataCenter, data);
             }
         }));
 
         ScheduleMaintenance(refreshRequestedPairs: false);
         return new(stored, failed.ToArray(), failures);
+    }
+
+    /// <summary>A copy whose world list is its own, so merging into it never touches a list someone else holds.</summary>
+    private static CachedMarketData WithOwnWorlds(CachedMarketData data) => new()
+    {
+        ItemId = data.ItemId,
+        DataCenter = data.DataCenter,
+        FetchedAtUnix = data.FetchedAtUnix,
+        LastUploadTimeUnixMilliseconds = data.LastUploadTimeUnixMilliseconds,
+        DCAveragePrice = data.DCAveragePrice,
+        HQAveragePrice = data.HQAveragePrice,
+        Worlds = new List<CachedWorldData>(data.Worlds)
+    };
+
+    private bool TryGetPending(int itemId, string dataCenter, long cutoffUnix, out CachedMarketData data)
+    {
+        if (_pendingPersist.TryGetValue((itemId, dataCenter), out var pending) && pending.FetchedAtUnix > cutoffUnix)
+        {
+            data = WithOwnWorlds(pending);
+            return true;
+        }
+
+        data = null!;
+        return false;
+    }
+
+    private bool IsPendingFresh((int itemId, string dataCenter) pair, long cutoffUnix) =>
+        _pendingPersist.TryGetValue(pair, out var pending) && pending.FetchedAtUnix > cutoffUnix;
+
+    /// <summary>
+    /// Queues one fetched entry for persistence. A pair already queued is replaced by the newer
+    /// fetch, keeping any newer world evidence the queued one carried.
+    /// </summary>
+    private void EnqueuePersist(int itemId, string dataCenter, CachedMarketData data)
+    {
+        var copy = WithOwnWorlds(data);
+        _pendingPersist.AddOrUpdate((itemId, dataCenter), copy,
+            (_, queued) => MarketEvidenceCacheMerger.PreferNewestWorldEvidence(queued, copy));
+        SchedulePersistFlush();
+    }
+
+    private void SchedulePersistFlush()
+    {
+        if (Interlocked.CompareExchange(ref _persistFlushScheduled, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = RunPersistFlushAsync();
+    }
+
+    /// <summary>
+    /// The single background flusher: waits a short coalescing window (skipped once a full
+    /// chunk is queued), then writes everything queued under the populate gate.
+    /// </summary>
+    private async Task RunPersistFlushAsync()
+    {
+        try
+        {
+            if (_pendingPersist.Count < PersistChunkSize)
+            {
+                await Task.Delay(PersistCoalesceWindow);
+            }
+
+            await _populateSemaphore.WaitAsync();
+            try
+            {
+                await FlushPendingPersistCoreAsync();
+            }
+            finally
+            {
+                _populateSemaphore.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "[IndexedDbMarketCache] Background market cache write failed");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _persistFlushScheduled, 0);
+        }
+
+        // Entries queued after the last chunk was taken get their own flush.
+        if (!_pendingPersist.IsEmpty)
+        {
+            SchedulePersistFlush();
+        }
+    }
+
+    /// <summary>
+    /// Writes every queued entry in chunks, merged with the stored reading inside one IndexedDB
+    /// transaction per chunk. Runs under the populate gate. An entry leaves the queue only once
+    /// written (or once its write failed), and only if no newer fetch replaced it meanwhile.
+    /// </summary>
+    private async Task FlushPendingPersistCoreAsync()
+    {
+        while (!_pendingPersist.IsEmpty)
+        {
+            var chunk = _pendingPersist.Take(PersistChunkSize).ToArray();
+            if (chunk.Length == 0)
+            {
+                return;
+            }
+
+            var batchEntries = chunk.Select(pair =>
+            {
+                var key = GetKey(pair.Key.itemId, pair.Key.dataCenter);
+                return new IndexedDbMarketCacheBatchEntry
+                {
+                    Key = key,
+                    Data = new IndexedDbMarketCacheEntry
+                    {
+                        Key = key,
+                        ItemId = pair.Key.itemId,
+                        DataCenter = pair.Key.dataCenter,
+                        FetchedAtUnix = pair.Value.FetchedAtUnix,
+                        LastUploadTimeUnixMilliseconds = pair.Value.LastUploadTimeUnixMilliseconds,
+                        DcAvgPrice = pair.Value.DCAveragePrice,
+                        HqAvgPrice = pair.Value.HQAveragePrice,
+                        Worlds = pair.Value.Worlds
+                    }
+                };
+            }).ToList();
+
+            try
+            {
+                await _jsRuntime.InvokeVoidAsync(
+                    "IndexedDB.mergeAndSaveMarketDataBatch",
+                    batchEntries,
+                    DateTimeToUnix(DateTime.UtcNow) - (long)RetainedEvidenceHorizon.TotalSeconds);
+                _logger?.LogDebug("[IndexedDbMarketCache] Persisted {Count} queued market entries", chunk.Length);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(
+                    ex,
+                    "[IndexedDbMarketCache] Could not persist {Count} fetched market entries; they price this session only",
+                    chunk.Length);
+            }
+
+            foreach (var pair in chunk)
+            {
+                // Only the exact entry written leaves; a newer fetch queued meanwhile stays.
+                _pendingPersist.TryRemove(pair);
+            }
+
+            await MainThreadYield.Async();
+        }
     }
 
     private async Task<RequestedCacheState> AnalyzeRequestedCacheAsync(
@@ -871,6 +1009,18 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
             var freshKeys = new HashSet<string>(StringComparer.Ordinal);
             var staleKeys = new HashSet<string>(StringComparer.Ordinal);
 
+            // Entries still queued for persistence count as stored, with their own fetch time.
+            foreach (var (key, request) in requestsByKey)
+            {
+                if (!_pendingPersist.TryGetValue(request, out var pending))
+                {
+                    continue;
+                }
+
+                presentKeys.Add(key);
+                (pending.FetchedAtUnix > cutoffUnix ? freshKeys : staleKeys).Add(key);
+            }
+
             foreach (var entry in entries ?? new List<IndexedDbMarketCacheFreshness>())
             {
                 if (!requestsByKey.ContainsKey(entry.Key))
@@ -878,7 +1028,11 @@ public class IndexedDbMarketCacheService : IMarketCacheService, IMarketCacheDiag
                     continue;
                 }
 
-                presentKeys.Add(entry.Key);
+                if (!presentKeys.Add(entry.Key))
+                {
+                    continue;
+                }
+
                 if (entry.FetchedAtUnix <= cutoffUnix)
                 {
                     staleKeys.Add(entry.Key);

@@ -101,10 +101,15 @@ public sealed class MarketPriceLadderAnalysisService : IMarketPriceLadderAnalysi
             await YieldBetweenStagesAsync(execution, ct);
 
             ApplyLensRanks(worlds, MarketAcquisitionLens.MinimumUpfrontCost);
-            ApplyLensRanks(worlds, MarketAcquisitionLens.BulkValue);
+            if (execution.IncludeSecondaryLensesAndBands)
+            {
+                ApplyLensRanks(worlds, MarketAcquisitionLens.BulkValue);
+            }
             await YieldBetweenStagesAsync(execution, ct);
 
-            var scopePriceBands = BuildScopePriceBands(worlds, item.TotalQuantity, scopePriceContext);
+            var scopePriceBands = execution.IncludeSecondaryLensesAndBands
+                ? BuildScopePriceBands(worlds, item.TotalQuantity, scopePriceContext)
+                : new List<MarketScopePriceBand>();
             var procurementSignalWorld = SelectBestActionableWorld(worlds);
 
             analyses.Add(new MarketItemAnalysis
