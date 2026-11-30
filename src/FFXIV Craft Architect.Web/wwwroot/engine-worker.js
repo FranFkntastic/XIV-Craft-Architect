@@ -15,6 +15,9 @@ let sessionFault = null;
 let injectedStall = false;
 let activeSessionCommand = null;
 const activeExecutions = new Map();
+// Last time managed code posted anything (progress included). A command that keeps
+// reporting is working, however long it runs; only silence counts as a stall.
+let lastManagedActivityAt = performance.now();
 const neverSettles = new Promise(() => {});
 
 self.onmessage = async event => {
@@ -183,6 +186,7 @@ async function initializeManagedRuntime() {
             .create();
         runtime.setModuleImports("engine-worker", {
             postMessage(messageJson) {
+                lastManagedActivityAt = performance.now();
                 self.postMessage({
                     kind: "managed-json",
                     messageJson,
@@ -250,6 +254,9 @@ async function answerHealth(message) {
             oldestCommandKind: oldestCommand?.kind ?? null,
             oldestCommandAgeMilliseconds: oldestCommand
                 ? Math.round(now - oldestCommand.startedAt)
+                : 0,
+            oldestCommandSilentMilliseconds: oldestCommand
+                ? Math.round(now - Math.max(oldestCommand.startedAt, lastManagedActivityAt))
                 : 0,
             workerInstanceId
         }

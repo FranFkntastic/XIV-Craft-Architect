@@ -13,7 +13,9 @@ const workerStartupAttempts = 3;
 const workerRestartBackoffMilliseconds = [1000, 4000];
 const workerHealthIntervalMilliseconds = 5000;
 const workerUnresponsiveMilliseconds = 60000;
-const workerStalledCommandMilliseconds = 60000;
+// Measured from the command's last progress, not its start: long analyses that keep
+// reporting (rate-limited Universalis fetches, big route searches) are never stalls.
+const workerStalledCommandMilliseconds = 120000;
 const leaseCooldownMilliseconds = 30000;
 const followerDistrustMilliseconds = 10000;
 const faultInjectionStorageKey = "craft-architect-engine-fault";
@@ -455,13 +457,14 @@ export function createEngineWorkerController(
             });
             return;
         }
-        if (Number.isFinite(health.oldestCommandAgeMilliseconds) &&
-            health.oldestCommandAgeMilliseconds >= workerStalledCommandMilliseconds) {
+        if (Number.isFinite(health.oldestCommandSilentMilliseconds) &&
+            health.oldestCommandSilentMilliseconds >= workerStalledCommandMilliseconds) {
             handleWorkerFailure({
                 code: "engine-command-stalled",
-                reason: `${health.oldestCommandKind ?? "a command"} has not finished after ` +
-                    `${seconds(health.oldestCommandAgeMilliseconds)} while the Worker was otherwise idle`,
-                threshold: `command stalled ${seconds(workerStalledCommandMilliseconds)}`
+                reason: `${health.oldestCommandKind ?? "a command"} has reported no progress for ` +
+                    `${seconds(health.oldestCommandSilentMilliseconds)} ` +
+                    `(running ${seconds(health.oldestCommandAgeMilliseconds)}) while the Worker was otherwise idle`,
+                threshold: `no command progress for ${seconds(workerStalledCommandMilliseconds)}`
             });
         }
     }
