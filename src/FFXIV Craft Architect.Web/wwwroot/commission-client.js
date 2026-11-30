@@ -184,6 +184,35 @@ export class CommissionBriefApiClient {
         return { eligible: requiredBoolean(result.eligible, "Account claim eligibility") };
     }
 
+    // The signed-in account's own characters the company already approved, so a
+    // returning crafter claims as one of them without searching Lodestone again.
+    async loadApprovedCharacters(accessKey) {
+        const key = requiredCapability(accessKey, "Account access key");
+        const result = requiredObject(await adaptResponse(await this.fetch(
+            `${this.briefPath}/approved-characters`,
+            {
+                headers: {
+                    "Accept": "application/json",
+                    "X-Profile-Key": key
+                },
+                cache: "no-store",
+                redirect: "error"
+            })), "Approved characters");
+        if (!Array.isArray(result.characters)) {
+            throw new Error("Approved characters are missing.");
+        }
+        return result.characters.map(character => {
+            const value = requiredObject(character, "Approved character");
+            return {
+                displayName: requiredText(value.characterName, "Approved character name"),
+                worldName: requiredText(value.homeWorld, "Approved character home world"),
+                dataCenter: optionalText(value.dataCenter),
+                lodestoneCharacterId: requiredText(value.lodestoneCharacterId, "Approved character Lodestone ID"),
+                lodestoneProfileUrl: requiredText(value.lodestoneProfileUrl, "Approved character Lodestone profile")
+            };
+        });
+    }
+
     async loadMembershipStanding(accessKey) {
         const key = requiredCapability(accessKey, "Account access key");
         const result = requiredObject(await adaptResponse(await this.fetch(

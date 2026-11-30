@@ -168,6 +168,22 @@ public sealed class TradeCommissionOperationsClient(
                 throw new CompanyCommissionRevisionConflictException(
                     problem?.Message ?? problem?.ErrorMessage);
             }
+            if (string.Equals(
+                    problem?.Error,
+                    CompanyCharacterApprovalConflict.ErrorCode,
+                    StringComparison.Ordinal) &&
+                problem!.ApprovalId is { } approvalId &&
+                approvalId != Guid.Empty)
+            {
+                throw new CompanyCharacterApprovalConflictException(
+                    new CompanyCharacterApprovalConflict(
+                        approvalId,
+                        string.IsNullOrWhiteSpace(problem.ApprovedAccountDisplayName)
+                            ? null
+                            : problem.ApprovedAccountDisplayName.Trim(),
+                        problem.ApprovedAtUtc,
+                        problem.Message ?? problem.ErrorMessage));
+            }
 
             throw new InvalidOperationException(
                 problem?.Message ??
@@ -293,6 +309,23 @@ public sealed class TradeCommissionOperationsClient(
                 "Claim-link issuance returned an empty response.");
     }
 
+    // Ends a character approval so a blocked identity confirmation can proceed.
+    public async Task RevokeCharacterApprovalAsync(
+        Guid companyId,
+        Guid approvalId,
+        CancellationToken cancellationToken = default,
+        HostedProfileConnectionSettings? capturedConnection = null)
+    {
+        using var response = await SendAsync(
+            HttpMethod.Post,
+            $"trade/v1/companies/{companyId:D}/character-approvals/{approvalId:D}/revoke",
+            null,
+            null,
+            cancellationToken,
+            capturedConnection);
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
     private async Task<HttpResponseMessage> SendAsync(
         HttpMethod method,
         string relativePath,
@@ -374,7 +407,30 @@ public sealed class TradeCommissionOperationsClient(
     private sealed record CommissionOperationsProblem(
         string? Error,
         string? ErrorMessage,
-        string? Message);
+        string? Message,
+        Guid? ApprovalId = null,
+        string? ApprovedAccountDisplayName = null,
+        DateTimeOffset? ApprovedAtUtc = null);
+}
+
+/// <summary>
+/// The host refused an identity confirmation because the claimed character already
+/// stands approved for another account in the company.
+/// </summary>
+public sealed record CompanyCharacterApprovalConflict(
+    Guid ApprovalId,
+    string? ApprovedAccountDisplayName,
+    DateTimeOffset? ApprovedAtUtc,
+    string? Message)
+{
+    public const string ErrorCode = "character_approved_for_another_account";
+}
+
+public sealed class CompanyCharacterApprovalConflictException(CompanyCharacterApprovalConflict conflict)
+    : InvalidOperationException(conflict.Message ??
+        "This character is already approved for a different account in this company.")
+{
+    public CompanyCharacterApprovalConflict Conflict { get; } = conflict;
 }
 
 internal sealed class CompanyCommissionRevisionConflictException : InvalidOperationException

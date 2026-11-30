@@ -328,75 +328,44 @@ public sealed class TradeCommissionOperationsService(
         return winner;
     }
 
-    public async Task<TradeCommissionOperatorResult> ConfirmIdentityAsync(
+    // The host finds or creates the company crafter for the claimed character; the
+    // browser only names the Lodestone character it confirms. The claim's character ID
+    // rides along for hosts that still read a crafter ID from the command.
+    public Task<TradeCommissionOperatorResult> ConfirmIdentityAsync(
         CompanyCommissionOwnerProjection current,
-        TradeCrafterProfile crafter,
         string lodestoneCharacterId,
         CancellationToken cancellationToken = default)
     {
-        if (crafter.Id == Guid.Empty ||
-            crafter.CompanyProfileId != current.Order.CompanyProfileId ||
-            !string.Equals(
-                crafter.LodestoneCharacterId,
-                lodestoneCharacterId,
-                StringComparison.Ordinal))
-        {
-            return Rejected(
-                current,
-                "The confirmed company crafter must match the submitted Lodestone identity.");
-        }
+        var claimantCharacterId =
+            current.Order.CompanyCommission?.ClaimantCharacter?.ClaimantCharacterId ?? Guid.Empty;
+        return ExecuteAsync(
+            current,
+            "confirm-identity",
+            new { crafterId = claimantCharacterId, lodestoneCharacterId },
+            context => new ConfirmCompanyCommissionIdentityCommand(
+                context,
+                claimantCharacterId,
+                lodestoneCharacterId),
+            cancellationToken);
+    }
 
+    // Ends the approval that blocks an identity confirmation, so the commissioner can
+    // confirm the claim for the account that now holds it.
+    public async Task<TradeCommissionOperatorResult> RevokeCharacterApprovalAsync(
+        CompanyCommissionOwnerProjection current,
+        Guid approvalId,
+        CancellationToken cancellationToken = default)
+    {
         try
         {
             var authority = await CaptureOrderAuthorityAsync();
-            if (!await tradeOperations.SaveCrafterAsync(crafter))
-            {
-                return Rejected(
-                    current,
-                    "Browser storage could not create or update the company crafter.");
-            }
-            await RequireCurrentAuthorityAsync(authority, "identity confirmation");
-
-            await profileSync.QueueLocalSaveAsync(
-                ProfileSyncCollections.TradeCrafters,
-                crafter.Id.ToString("D"));
-            await RequireCurrentAuthorityAsync(authority, "identity confirmation");
-            await profileSync.SyncNowAsync(cancellationToken);
-            await RequireCurrentAuthorityAsync(authority, "identity confirmation");
-            var crafterConflict = profileSync.Conflicts.FirstOrDefault(item =>
-                string.Equals(
-                    item.Collection,
-                    ProfileSyncCollections.TradeCrafters,
-                    StringComparison.Ordinal) &&
-                string.Equals(
-                    item.ObjectId,
-                    crafter.Id.ToString("D"),
-                    StringComparison.OrdinalIgnoreCase));
-            if (crafterConflict != null)
-            {
-                return Rejected(
-                    current,
-                    "The company crafter changed on the hosted profile. Resolve that roster conflict before confirming identity.");
-            }
-
-            var commission = RequireCommission(current);
-            var fresh = await client.LoadOwnerProjectionAsync(
-                authority.Connection,
-                commission.CompanyId.Value,
-                commission.CommissionId,
-                cancellationToken);
-            ValidateProjection(current.Order, fresh);
-            await ApplyProjectionAsync(authority, fresh);
-            return await ExecuteAsync(
-                fresh,
-                "confirm-identity",
-                new { crafterId = crafter.Id, lodestoneCharacterId },
-                context => new ConfirmCompanyCommissionIdentityCommand(
-                    context,
-                    crafter.Id,
-                    lodestoneCharacterId),
+            await client.RevokeCharacterApprovalAsync(
+                current.Order.CompanyProfileId,
+                approvalId,
                 cancellationToken,
-                authority);
+                authority.Connection);
+            _errors.Remove(current.Order.Id);
+            return new TradeCommissionOperatorResult(true, current);
         }
         catch (Exception exception)
         {
@@ -1213,6 +1182,14 @@ public sealed class TradeCommissionOperationsService(
             throw new InvalidOperationException(
                 "The hosted commission changed repeatedly while the command was being applied.");
         }
+        catch (CompanyCharacterApprovalConflictException conflict) when (!hostCommitted)
+        {
+            _errors[current.Order.Id] = conflict.Message;
+            return Rejected(commandProjection, conflict.Message) with
+            {
+                ApprovalConflict = conflict.Conflict
+            };
+        }
         catch (Exception exception)
         {
             _errors[current.Order.Id] = exception.Message;
@@ -1766,4 +1743,5 @@ public sealed record TradeCommissionOperatorResult(
     string? Message = null,
     string? RecoveryUrl = null,
     string? ClaimUrl = null,
-    bool HostCommitted = false);
+    bool HostCommitted = false,
+    CompanyCharacterApprovalConflict? ApprovalConflict = null);

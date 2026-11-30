@@ -21,7 +21,8 @@ public partial class TradeOrders
     private string _commissionSettlementRetractionReason = string.Empty;
     private string _commissionResolutionNote = string.Empty;
     private string _commissionSharedComment = string.Empty;
-    private Guid? _commissionIdentityCrafterId;
+    private Guid? _commissionIdentityConflictOrderId;
+    private CompanyCharacterApprovalConflict? _commissionIdentityConflict;
     private Guid? _retryingCommissionDiagnosticId;
     private bool _isCommissionCommandRunning;
     private bool _showCommissionTermsRevision;
@@ -320,45 +321,12 @@ public partial class TradeOrders
         _commissionTermsRevisionDirty = false;
         _commissionTermsRevisionPaymentDirty = false;
         ResetCommissionTermsRevisionBase();
-        var character = CommissionOperations.GetForOrder(order.Id)?.Order.CompanyCommission?.ClaimantCharacter;
-        _commissionIdentityCrafterId = character == null
-            ? order.AssignedCrafterId
-            : FindExistingCommissionCrafter(character)?.Id;
-    }
-
-    // The host resolves a claimant's existing company crafter into the character
-    // identity, so confirmation updates that crafter instead of creating a second one.
-    private TradeCrafterProfile? FindExistingCommissionCrafter(
-        CompanyCommissionClaimantCharacter character)
-    {
-        var lodestoneCharacterId = character.LodestoneCharacterId?.Trim();
-        var reused = _crafters.FirstOrDefault(
-            crafter => crafter.Id == character.ClaimantCharacterId);
-        if (reused != null && IsExactLodestone(reused, lodestoneCharacterId))
+        if (_commissionIdentityConflictOrderId != order.Id)
         {
-            return reused;
+            _commissionIdentityConflictOrderId = null;
+            _commissionIdentityConflict = null;
         }
-
-        return string.IsNullOrWhiteSpace(lodestoneCharacterId)
-            ? null
-            : _crafters
-                .Where(crafter => string.Equals(
-                    crafter.LodestoneCharacterId?.Trim(),
-                    lodestoneCharacterId,
-                    StringComparison.Ordinal))
-                .OrderBy(crafter => crafter.CreatedAtUtc)
-                .ThenBy(crafter => crafter.Id)
-                .FirstOrDefault();
     }
-
-    private static bool IsExactLodestone(
-        TradeCrafterProfile crafter,
-        string? lodestoneCharacterId) =>
-        !string.IsNullOrWhiteSpace(crafter.LodestoneCharacterId) &&
-        string.Equals(
-            crafter.LodestoneCharacterId.Trim(),
-            lodestoneCharacterId,
-            StringComparison.Ordinal);
 
     private CompanyCommissionOutputProgress? GetSelectedOutputProgress(
         Guid lineId) =>
@@ -413,19 +381,20 @@ public partial class TradeOrders
             : "0";
     }
 
-    private string CommissionIdentityCrafterValue
-    {
-        get => _commissionIdentityCrafterId?.ToString("D") ?? string.Empty;
-        set => _commissionIdentityCrafterId = ParseNullableGuid(value);
-    }
+    // A confirmation the host refused because the character stands approved for
+    // another account, shown on the claim it was raised for until it is resolved.
+    private CompanyCharacterApprovalConflict? GetCommissionIdentityConflict(
+        TradeCompanyCommission commission) =>
+        _commissionIdentityConflictOrderId == commission.CommissionId
+            ? _commissionIdentityConflict
+            : null;
 
-    private IReadOnlyList<CompactSelectOption> GetCommissionCrafterOptions() =>
-    [
-        new(string.Empty, "Create from claimant character"),
-        .. _crafters.Select(crafter =>
-            new CompactSelectOption(crafter.Id.ToString("D"), crafter.DisplayName))
-    ];
+    private static string FormatApprovedAccountName(CompanyCharacterApprovalConflict? conflict) =>
+        string.IsNullOrWhiteSpace(conflict?.ApprovedAccountDisplayName)
+            ? "another account"
+            : conflict.ApprovedAccountDisplayName;
 
+    // The host finds or creates the company crafter for the claimed character.
     private async Task ConfirmCommissionIdentityAsync()
     {
         if (!EnsureHostedOrderMutationAvailable())
@@ -434,8 +403,9 @@ public partial class TradeOrders
         }
 
         var owner = SelectedCommissionOwner;
-        var character = owner?.Order.CompanyCommission?.ClaimantCharacter;
-        if (owner == null || character == null)
+        var commission = owner?.Order.CompanyCommission;
+        var character = commission?.ClaimantCharacter;
+        if (owner == null || commission == null || character == null)
         {
             return;
         }
@@ -451,24 +421,72 @@ public partial class TradeOrders
         _isCommissionCommandRunning = true;
         try
         {
-            var crafter = BuildConfirmedCommissionCrafter(
-                owner.Order.CompanyProfileId,
-                character);
-            if (crafter == null)
-            {
-                return;
-            }
-
             var result = await CommissionOperations.ConfirmIdentityAsync(
                 owner,
-                crafter,
                 character.LodestoneCharacterId);
+            if (result.ApprovalConflict is { } conflict)
+            {
+                _commissionIdentityConflictOrderId = commission.CommissionId;
+                _commissionIdentityConflict = conflict;
+                return;
+            }
+            _commissionIdentityConflictOrderId = null;
+            _commissionIdentityConflict = null;
             ApplyCommissionResult(result, "Crafter identity confirmed");
             if (result.Success && _companyProfile != null)
             {
+                // Pull the crafter record the host created or reused for this claim.
+                try
+                {
+                    await ProfileSync.SyncNowAsync();
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    Logger.LogWarning(
+                        exception,
+                        "Profile sync after confirming commission {CommissionId} failed; the crafter roster refreshes on the next sync.",
+                        commission.CommissionId);
+                }
                 _crafters = (await TradeOperationsPersistence.LoadCraftersAsync(
                     _companyProfile.Id)).ToList();
             }
+        }
+        finally
+        {
+            _isCommissionCommandRunning = false;
+        }
+    }
+
+    private async Task RevokeCommissionIdentityApprovalAsync()
+    {
+        if (!EnsureHostedOrderMutationAvailable())
+        {
+            return;
+        }
+
+        var owner = SelectedCommissionOwner;
+        var commission = owner?.Order.CompanyCommission;
+        if (owner == null || commission == null ||
+            GetCommissionIdentityConflict(commission) is not { } conflict)
+        {
+            return;
+        }
+
+        _isCommissionCommandRunning = true;
+        try
+        {
+            var result = await CommissionOperations.RevokeCharacterApprovalAsync(
+                owner,
+                conflict.ApprovalId);
+            if (!result.Success)
+            {
+                Snackbar.Add(
+                    result.Message ?? "The approval could not be revoked.",
+                    Severity.Error);
+                return;
+            }
+            _commissionIdentityConflictOrderId = null;
+            _commissionIdentityConflict = null;
         }
         finally
         {
@@ -911,87 +929,6 @@ public partial class TradeOrders
         SelectOrder(projection.Order);
         _activeOpsTab = activeTab;
     }
-
-    private TradeCrafterProfile? BuildConfirmedCommissionCrafter(
-        Guid companyProfileId,
-        CompanyCommissionClaimantCharacter character)
-    {
-        TradeCrafterProfile crafter;
-        if (_commissionIdentityCrafterId is { } selectedId)
-        {
-            var existing = _crafters.FirstOrDefault(item => item.Id == selectedId);
-            if (existing == null)
-            {
-                Snackbar.Add(
-                    "The selected company crafter no longer exists.",
-                    Severity.Error);
-                return null;
-            }
-            if (!IsExactLodestone(
-                    existing,
-                    character.LodestoneCharacterId?.Trim()))
-            {
-                Snackbar.Add(
-                    "The selected crafter belongs to a different Lodestone character.",
-                    Severity.Error);
-                return null;
-            }
-
-            crafter = CopyCrafterProfile(existing);
-        }
-        else
-        {
-            var existing = FindExistingCommissionCrafter(character);
-            crafter = existing != null
-                ? CopyCrafterProfile(existing)
-                : new TradeCrafterProfile
-                {
-                    Id = character.ClaimantCharacterId,
-                    CompanyProfileId = companyProfileId,
-                    CreatedAtUtc = DateTime.UtcNow
-                };
-        }
-
-        crafter.DisplayName = character.CharacterName.Trim();
-        crafter.WorldName = character.HomeWorld.Trim();
-        crafter.LodestoneCharacterId = character.LodestoneCharacterId?.Trim();
-        crafter.LodestoneProfileUrl = character.LodestoneProfileUrl?.Trim();
-        crafter.LodestoneLastSyncedAtUtc = DateTime.UtcNow;
-        crafter.UpdatedAtUtc = DateTime.UtcNow;
-        return crafter;
-    }
-
-    private static TradeCrafterProfile CopyCrafterProfile(
-        TradeCrafterProfile source) =>
-        new()
-        {
-            Id = source.Id,
-            CompanyProfileId = source.CompanyProfileId,
-            DisplayName = source.DisplayName,
-            Alias = source.Alias,
-            ContactHandle = source.ContactHandle,
-            DiscordHandle = source.DiscordHandle,
-            SocialProfileUrl = source.SocialProfileUrl,
-            WorldName = source.WorldName,
-            DataCenter = source.DataCenter,
-            LodestoneCharacterId = source.LodestoneCharacterId,
-            LodestoneProfileUrl = source.LodestoneProfileUrl,
-            LodestoneLastSyncedAtUtc = source.LodestoneLastSyncedAtUtc,
-            LodestoneAvatarUrl = source.LodestoneAvatarUrl,
-            LodestonePortraitUrl = source.LodestonePortraitUrl,
-            LodestoneFreeCompanyName = source.LodestoneFreeCompanyName,
-            LodestoneRace = source.LodestoneRace,
-            LodestoneClan = source.LodestoneClan,
-            LodestoneGender = source.LodestoneGender,
-            AvailabilityNotes = source.AvailabilityNotes,
-            PaymentNotes = source.PaymentNotes,
-            OperatorNotes = source.OperatorNotes,
-            JobLevels = source.JobLevels.ToArray(),
-            RemoteId = source.RemoteId,
-            SyncState = source.SyncState,
-            CreatedAtUtc = source.CreatedAtUtc,
-            UpdatedAtUtc = source.UpdatedAtUtc
-        };
 
     private static string FormatCanonicalCommissionState(
         TradeOrder order,

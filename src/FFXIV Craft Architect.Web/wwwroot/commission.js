@@ -1321,6 +1321,9 @@ function renderAccess() {
 
     if (projection.kind === "participant") {
         const canMutate = canUseActiveParticipantMutations(projection);
+        // A claim bound to a Discord account opens on any device through sign-in; the
+        // private workspace link only matters for claims made before that.
+        const linkBound = !projection.claimAccountEvidence;
         setText("accessState", canMutate ? "Can update order" : "Reference only");
         accessNote.append(
             element(
@@ -1328,14 +1331,18 @@ function renderAccess() {
                 null,
                 canMutate
                     ? "This private workspace can update the commission."
-                    : "This participant access is retained for reference."),
-            element(
+                    : "This participant access is retained for reference."));
+        if (!canMutate) {
+            accessNote.append(element(
                 "small",
                 null,
-                canMutate
-                    ? "This private workspace link stays valid while your participant access is active. Keep it private: anyone holding it can act as you."
-                    : "Canceled and fulfilled commissions do not accept ordinary participant mutations.")
-        );
+                "Canceled and fulfilled commissions do not accept ordinary participant mutations."));
+        } else if (linkBound) {
+            accessNote.append(element(
+                "small",
+                null,
+                "This private workspace link stays valid while your participant access is active. Keep it private: anyone holding it can act as you."));
+        }
         if (projection.claimantCharacter) {
             const crafter = projection.claimantCharacter;
             accessNote.append(element(
@@ -1351,7 +1358,7 @@ function renderAccess() {
                     null,
                     `Discord verified: ${account.discordDisplayNameSnapshot} · User ID ${account.discordUserId}`));
         }
-        if (state.access?.participantSecret) {
+        if (linkBound && state.access?.participantSecret) {
             actions.append(createButton(
                 "Copy private workspace link",
                 copyPrivateWorkspaceLink));
@@ -1375,8 +1382,7 @@ function renderAccess() {
                 null,
                 state.capabilities.claimCapability
                     ? "This link lets you claim the commission."
-                    : "Your account can claim this commission."),
-            element("small", null, "After claiming, you'll receive a private workspace link to manage your work."));
+                    : "Your account can claim this commission."));
         return;
     }
     setText("accessState", "View only");
@@ -1687,13 +1693,11 @@ function openClaimForm() {
     const form = element("form", "action-form");
     const grid = element("div", "form-grid");
     const character = createInput("text", "characterName", {
-        required: true,
         maxLength: 64,
         autocomplete: "off",
         placeholder: "First Last"
     });
     const world = createInput("text", "homeWorld", {
-        required: true,
         maxLength: 32,
         autocomplete: "off",
         placeholder: "Behemoth"
@@ -1722,17 +1726,13 @@ function openClaimForm() {
             element("span", null, "Discord account verified by sign-in"));
         form.append(account);
     }
-    form.append(
-        grid,
-        element(
-            "p",
-            "form-help",
-            "Discord confirms account ownership and Lodestone confirms that the character exists. The commissioner separately confirms that they belong together."),
-        searchActions,
-        error,
-        results,
-        preview
-    );
+    // Returning crafters claim as a character the company already approved; the
+    // Lodestone search stays one click away under "Another character…".
+    const approved = element("div", "field");
+    approved.hidden = true;
+    const searchSection = element("div", "action-form");
+    searchSection.append(grid, searchActions, results, preview);
+    form.append(approved, searchSection, error);
     const relationship = buildClaimRelationship();
     form.append(relationship.node);
     addFormFooter(form, `Claim terms v${state.projection.public.terms.version}`);
@@ -1752,6 +1752,53 @@ function openClaimForm() {
         }
     });
     showActionForm(form);
+    void offerApprovedCharacters(approved, searchSection, error);
+}
+
+async function offerApprovedCharacters(target, search, error) {
+    if (!state.account?.accessKey) return;
+    let characters;
+    try {
+        characters = await state.client.loadApprovedCharacters(state.account.accessKey);
+    } catch (caught) {
+        // Without the list the claim falls back to the Lodestone search.
+        console.warn("[Commission] approved_characters_unavailable:", caught?.code, caught?.message);
+        return;
+    }
+    if (!characters.length || !target.isConnected || state.selectedLodestone) return;
+
+    const options = element("div", "lodestone-results");
+    const buttons = [];
+    const select = (button, character) => {
+        for (const item of buttons) {
+            item.classList.toggle("is-selected", item === button);
+            item.setAttribute("aria-pressed", String(item === button));
+        }
+        error.hidden = true;
+        search.hidden = Boolean(character);
+        state.selectedLodestone = character;
+    };
+    for (const character of characters) {
+        const button = element("button", "lodestone-result");
+        button.type = "button";
+        button.append(
+            element("strong", null, character.displayName),
+            element(
+                "span",
+                null,
+                `${character.worldName}${character.dataCenter ? ` · ${character.dataCenter}` : ""}`));
+        button.addEventListener("click", () => select(button, character));
+        buttons.push(button);
+        options.append(button);
+    }
+    const another = element("button", "lodestone-result other", "Another character…");
+    another.type = "button";
+    another.addEventListener("click", () => select(another, null));
+    buttons.push(another);
+    options.append(another);
+    target.replaceChildren(element("span", null, "Claim as"), options);
+    target.hidden = false;
+    select(buttons[0], characters[0]);
 }
 
 function buildClaimRelationship() {
@@ -2202,7 +2249,7 @@ async function submitClaim(request) {
         "claim",
         access,
         state.capabilities.claimCapability,
-        "Commission claimed. Your private workspace link is ready; keep it private.");
+        "Commission claimed.");
 }
 
 async function retryClaim() {
@@ -2219,7 +2266,7 @@ async function retryClaim() {
         "claim",
         access,
         state.capabilities.claimCapability,
-        "Commission claimed. Your private workspace link is ready; keep it private.");
+        "Commission claimed.");
 }
 
 async function recoverAccess() {
@@ -2366,7 +2413,9 @@ async function sendAuthorityExchange(command, access, authority, successMessage)
         showNotice(
             applied ? "The command was accepted but the brief did not refresh" : "The command did not complete",
             applied
-                ? `${caught.message} Your private workspace link is saved; you can return to it later.`
+                ? command === "claim"
+                    ? caught.message
+                    : `${caught.message} Your private workspace link is saved; you can return to it later.`
                 : refusedClaim
                     ? caught.message
                     : `${caught.message} Your claim may not have gone through. Retry to finish it — you won't create a duplicate claim.`);
@@ -2484,7 +2533,7 @@ async function claimAtChangedPayment() {
         "claim",
         access,
         state.capabilities.claimCapability,
-        "Commission claimed. Your private workspace link is ready; keep it private.");
+        "Commission claimed.");
 }
 
 function abandonPriceChangedClaim() {

@@ -267,7 +267,7 @@ else
                         }
                         else
                         {
-                            <button class="button primary" type="button" @onclick="() => _confirmingClaim = true">Claim commission</button>
+                            <button class="button primary" type="button" @onclick="BeginClaim">Claim commission</button>
                         }
                     </div>
                 </section>
@@ -596,6 +596,22 @@ else
         {
             _saving = false;
         }
+    }
+
+    // Members claim on the commission sheet, where the claim names a Lodestone
+    // character and the signed-in account is the authority. A host that does not send
+    // the sheet URL yet still takes the in-page claim.
+    private void BeginClaim()
+    {
+        if (string.IsNullOrWhiteSpace(_selectedCommission?.SheetUrl))
+        {
+            _confirmingClaim = true;
+            return;
+        }
+        var sheetUrl = _selectedCommission.SheetUrl;
+        Navigation.NavigateTo(
+            $"{sheetUrl}{(sheetUrl.Contains('?') ? "&" : "?")}claim=account",
+            forceLoad: true);
     }
 
     private async Task ClaimAsync()

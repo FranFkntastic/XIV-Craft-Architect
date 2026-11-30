@@ -879,6 +879,17 @@ textarea {
   border-color: var(--gold);
 }
 
+.lodestone-result.is-selected {
+  border-color: #4f8f4f;
+  background: #1d321d;
+}
+
+.lodestone-result.other {
+  place-content: center;
+  border-style: dashed;
+  color: var(--muted);
+}
+
 .lodestone-result span {
   color: var(--muted);
   font-size: 10px;
