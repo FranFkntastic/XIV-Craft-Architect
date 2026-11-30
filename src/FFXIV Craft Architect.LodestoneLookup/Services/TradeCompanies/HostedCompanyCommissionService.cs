@@ -356,13 +356,19 @@ public sealed partial class HostedCompanyCommissionService(
         CancellationToken cancellationToken = default) =>
         ExecuteCompanyCoreAsync(access, command, cancellationToken);
 
+    /// <summary>
+    /// The actor id a commissioner command records for this company access.
+    /// </summary>
+    public static string CommissionerActorId(TradeCompanyAccessContext access) =>
+        $"company-grant:{access.GrantId:D}";
+
     private Task<CompanyCommissionMutationResult> ExecuteCompanyCoreAsync(
         TradeCompanyAccessContext access,
         ICompanyCommissionCompanyCommand command,
         CancellationToken cancellationToken)
     {
         var actor = new CompanyCommissionActor(
-                $"company-grant:{access.GrantId:D}",
+                CommissionerActorId(access),
                 CompanyCommissionActorKind.Commissioner);
         return ExecuteAuthenticatedAsync(
             access,

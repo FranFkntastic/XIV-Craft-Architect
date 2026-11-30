@@ -49,6 +49,8 @@ public sealed record CharacterApprovalMutationResult(
 // Character approvals: one company, one account, one exact Lodestone character.
 public sealed partial class SqliteMembershipStore
 {
+    private const int SqliteConstraintError = 19;
+
     private const string ApprovalColumns = """
         approval_id, company_id, account_profile_id, lodestone_character_id, crafter_id,
         approved_by_actor_id, approved_at_utc, source, revoked_at_utc, revoked_by_actor_id
@@ -178,8 +180,9 @@ public sealed partial class SqliteMembershipStore
             source,
             null,
             null);
-        await using (var command = connection.CreateCommand())
+        try
         {
+            await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = $"""
                 INSERT INTO company_character_approvals ({ApprovalColumns})
@@ -197,8 +200,94 @@ public sealed partial class SqliteMembershipStore
             command.Parameters.AddWithValue("$source", ToStorage(source));
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
+        catch (SqliteException exception) when (exception.SqliteErrorCode == SqliteConstraintError)
+        {
+            // The active-character unique index is the final arbiter: another approval
+            // for this character won, so report it instead of writing.
+            var winner = await LoadActiveCharacterApprovalAsync(
+                connection,
+                transaction,
+                companyId,
+                lodestone,
+                cancellationToken);
+            if (winner == null)
+            {
+                throw;
+            }
+            await transaction.CommitAsync(cancellationToken);
+            return new CharacterApprovalMutationResult(
+                winner.AccountProfileId == accountProfileId
+                    ? CharacterApprovalMutationStatus.Replayed
+                    : CharacterApprovalMutationStatus.Conflict,
+                winner);
+        }
         await transaction.CommitAsync(cancellationToken);
         return new CharacterApprovalMutationResult(CharacterApprovalMutationStatus.Applied, approval);
+    }
+
+    /// <summary>
+    /// Every approval the company has made, oldest first; revoked ones only on request.
+    /// </summary>
+    public async Task<IReadOnlyList<CompanyCharacterApproval>> LoadCharacterApprovalsAsync(
+        CompanyId companyId,
+        bool includeRevoked,
+        CancellationToken cancellationToken = default)
+    {
+        if (!includeRevoked)
+        {
+            return await LoadActiveCharacterApprovalsAsync(companyId, cancellationToken);
+        }
+        if (companyId.Value == Guid.Empty)
+        {
+            return [];
+        }
+
+        await using var connection = await OpenAsync(cancellationToken);
+        await EnsureSchemaAsync(connection, cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT {ApprovalColumns}
+            FROM company_character_approvals
+            WHERE company_id = $companyId
+            ORDER BY approved_at_utc, approval_id;
+            """;
+        command.Parameters.AddWithValue("$companyId", companyId.ToString());
+        var approvals = new List<CompanyCharacterApproval>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            approvals.Add(ReadCharacterApproval(reader));
+        }
+        return approvals;
+    }
+
+    /// <summary>
+    /// Removes an approval a commissioner confirmation reserved when that confirmation
+    /// then failed to commit. This is not a revocation: the confirmation never happened,
+    /// so no history row is kept. Only an unrevoked commissioner-confirmation row with
+    /// exactly this id is removed; returns whether one was.
+    /// </summary>
+    public async Task<bool> DeleteReservedCharacterApprovalAsync(
+        CompanyId companyId,
+        Guid approvalId,
+        CancellationToken cancellationToken = default)
+    {
+        if (companyId.Value == Guid.Empty || approvalId == Guid.Empty)
+        {
+            throw new ArgumentException("A valid approval reservation is required.");
+        }
+
+        await using var connection = await OpenAsync(cancellationToken);
+        await EnsureSchemaAsync(connection, cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            DELETE FROM company_character_approvals
+            WHERE company_id = $companyId AND approval_id = $approvalId
+              AND revoked_at_utc IS NULL AND source = 'commissioner_confirmation';
+            """;
+        command.Parameters.AddWithValue("$companyId", companyId.ToString());
+        command.Parameters.AddWithValue("$approvalId", approvalId.ToString("D"));
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     /// <summary>
