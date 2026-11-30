@@ -212,15 +212,16 @@ public sealed class TradeMarginCalculator(
         /// </summary>
         internal int[] Leaves { get; } = [];
         internal TradeMarginCost? Issue { get; }
-        internal Func<MarketEvidenceSet, TradeMarginPricing, CancellationToken, Task<TradeMarginCost>> Price { get; }
+        internal Func<MarketEvidenceSet, TradeMarginPricing, TradeMarginRouteCache?, CancellationToken, Task<TradeMarginCost>> Price { get; }
 
         internal PreparedRow(TradeMarginCost issue)
         {
             Issue = issue;
-            Price = (_, _, _) => Task.FromResult(issue);
+            Price = (_, _, _, _) => Task.FromResult(issue);
         }
 
-        internal PreparedRow(int[] items, Func<MarketEvidenceSet, TradeMarginPricing, CancellationToken, Task<TradeMarginCost>> price)
+        internal PreparedRow(int[] items,
+            Func<MarketEvidenceSet, TradeMarginPricing, TradeMarginRouteCache?, CancellationToken, Task<TradeMarginCost>> price)
         {
             Leaves = items;
             Price = price;
@@ -241,7 +242,6 @@ public sealed class TradeMarginCalculator(
         // Invocation-local recipe and demand state never clears the planner's mutable cache.
         var data = new Dictionary<int, GarlandItem>();
         var edges = new Dictionary<int, MarginRecipe>();
-        var active = new HashSet<int>();
         var order = new List<int>();
         var root = await garland.GetItemAsync(itemId, ct);
         if (root == null)
@@ -254,7 +254,72 @@ public sealed class TradeMarginCalculator(
             return Issue(new TradeMarginCost(root.Name, root.IconId, null, null, [], "Not craftable"));
         }
 
-        async Task Discover(int id)
+        // The recipe an item is crafted from, or null for a bought leaf; throws on an incomplete recipe.
+        MarginRecipe? RecipeOf(int id, GarlandItem item)
+        {
+            if (item.Crafts?.Count is not > 0 && item.CompanyCrafts?.Count is not > 0)
+            {
+                return null;
+            }
+
+            var recipe = resolution.Resolve(new PlanNode { ItemId = id, Name = item.Name, Quantity = 1 }, item);
+            var workshop = item.Crafts?.FirstOrDefault(craft => craft.Id?.StartsWith("fc", StringComparison.Ordinal) == true);
+            var inputs = workshop != null ? workshop.Ingredients.Select(input => (input.Id, input.Amount)).ToList()
+                : recipe.CompanyCraft is { } company
+                ? company.Phases.SelectMany(phase => phase.Items).Select(input => (input.Id, input.Amount)).ToList()
+                : recipe.StandardRecipe?.Ingredients.Select(input => (input.Id, input.Amount)).ToList();
+            var yield = workshop == null ? recipe.Yield : 1;
+            if (inputs is not { Count: > 0 } || yield <= 0 || inputs.Any(input => input.Amount <= 0))
+            {
+                throw new InvalidOperationException("Recipe structure is incomplete.");
+            }
+
+            return new(yield, inputs);
+        }
+
+        // Fetch the whole tree a level at a time, every distinct item of a level at once. Each
+        // fetch and recipe outcome (item, recipe, or the exception it raised) is recorded, and
+        // the walk below replays them in exactly the serial depth-first order, so the order,
+        // cycle detection and which error wins are unchanged.
+        var fetched = new Dictionary<int, Task<GarlandItem?>> { [itemId] = Task.FromResult<GarlandItem?>(root) };
+        var recipes = new Dictionary<int, (MarginRecipe? Recipe, Exception? Error)>();
+        var frontier = new List<int> { itemId };
+        while (frontier.Count > 0)
+        {
+            try { await Task.WhenAll(frontier.Select(id => fetched[id])); }
+            catch { /* Each item's own failure is replayed, in order, by the walk below. */ }
+            ct.ThrowIfCancellationRequested();
+            var next = new List<int>();
+            foreach (var id in frontier)
+            {
+                if (!fetched[id].IsCompletedSuccessfully || fetched[id].Result is not { } item)
+                {
+                    continue;
+                }
+
+                MarginRecipe? recipe;
+                try { recipe = RecipeOf(id, item); }
+                catch (Exception ex)
+                {
+                    recipes[id] = (null, ex);
+                    continue;
+                }
+
+                recipes[id] = (recipe, null);
+                foreach (var input in recipe?.Inputs ?? [])
+                {
+                    if (!fetched.ContainsKey(input.Id))
+                    {
+                        fetched[input.Id] = garland.GetItemAsync(input.Id, ct);
+                        next.Add(input.Id);
+                    }
+                }
+            }
+            frontier = next;
+        }
+
+        var active = new HashSet<int>();
+        void Discover(int id)
         {
             if (active.Contains(id))
             {
@@ -267,33 +332,27 @@ public sealed class TradeMarginCalculator(
             }
 
             active.Add(id);
-            var item = (id == itemId ? root : await garland.GetItemAsync(id, ct))
-                ?? throw new ItemDataUnavailableException();
+            // Rethrows the fetch's own exception, exactly as awaiting it in place would.
+            var item = fetched[id].GetAwaiter().GetResult() ?? throw new ItemDataUnavailableException();
             data[id] = item;
-            if (item.Crafts?.Count > 0 || item.CompanyCrafts?.Count > 0)
+            var (recipe, error) = recipes[id];
+            if (error != null)
             {
-                var recipe = resolution.Resolve(new PlanNode { ItemId = id, Name = item.Name, Quantity = 1 }, item);
-                var workshop = item.Crafts?.FirstOrDefault(craft => craft.Id?.StartsWith("fc", StringComparison.Ordinal) == true);
-                var inputs = workshop != null ? workshop.Ingredients.Select(input => (input.Id, input.Amount)).ToList()
-                    : recipe.CompanyCraft is { } company
-                    ? company.Phases.SelectMany(phase => phase.Items).Select(input => (input.Id, input.Amount)).ToList()
-                    : recipe.StandardRecipe?.Ingredients.Select(input => (input.Id, input.Amount)).ToList();
-                var yield = workshop == null ? recipe.Yield : 1;
-                if (inputs is not { Count: > 0 } || yield <= 0 || inputs.Any(input => input.Amount <= 0))
-                {
-                    throw new InvalidOperationException("Recipe structure is incomplete.");
-                }
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+            }
 
-                edges[id] = new(yield, inputs);
-                foreach (var input in inputs)
+            if (recipe != null)
+            {
+                edges[id] = recipe;
+                foreach (var input in recipe.Inputs)
                 {
-                    await Discover(input.Id);
+                    Discover(input.Id);
                 }
             }
             active.Remove(id);
             order.Add(id);
         }
-        try { await Discover(itemId); }
+        try { Discover(itemId); }
         catch (ItemDataUnavailableException)
         {
             return Issue(new TradeMarginCost(root.Name, root.IconId, null, null, [], "Item data unavailable"));
@@ -315,20 +374,40 @@ public sealed class TradeMarginCalculator(
 
         var items = order.Where(id => id != itemId).ToArray();
         var leaves = includeRootMarket ? items.Append(itemId).ToArray() : items;
-        return new(leaves, async (evidence, pricing, token) =>
+        // Vendor prices are static game data: looked up once per prepared row (all at once), not
+        // on every price. A failed lookup is not kept, so the next price tries again.
+        IReadOnlyDictionary<int, decimal>? vendorPrices = null;
+        return new(leaves, async (evidence, pricing, routes, token) =>
         {
-            var vendorPrices = new Dictionary<int, decimal>();
-            // The sold item's own vendor price sits beside its materials'; routes never buy the root.
-            foreach (var id in items.Append(itemId))
+            vendorPrices ??= await VendorPricesAsync(items.Append(itemId), token);
+            var basis = new TradeMarginBasis(tree, evidence, vendorPrices, new MarketShoppingService(market), batch,
+                includeRootMarket, routes);
+            try
             {
-                var vendor = (await vendors.GetOrFetchAsync(id, token))?.CheapestGilPrice ?? 0;
-                if (vendor > 0)
-                {
-                    vendorPrices[id] = vendor;
-                }
+                return await basis.PriceAsync(pricing, token);
             }
-            return await new TradeMarginBasis(tree, evidence, vendorPrices, new MarketShoppingService(market), batch, includeRootMarket).PriceAsync(pricing, token);
+            finally
+            {
+                // Repricing later (labor, sources, batch) reuses the basis's own routes only.
+                basis.DetachSharedRoutes();
+            }
         });
+    }
+
+    /// <summary>The cheapest gil vendor price of each item that has one; the sold item's sits beside its materials'.</summary>
+    private async Task<IReadOnlyDictionary<int, decimal>> VendorPricesAsync(IEnumerable<int> ids, CancellationToken ct)
+    {
+        var lookups = ids.Distinct().Select(async id =>
+            (id, price: vendors.Get(id)?.CheapestGilPrice ?? (await vendors.GetOrFetchAsync(id, ct))?.CheapestGilPrice ?? 0)).ToArray();
+        var prices = new Dictionary<int, decimal>();
+        foreach (var (id, price) in await Task.WhenAll(lookups))
+        {
+            if (price > 0)
+            {
+                prices[id] = price;
+            }
+        }
+        return prices;
     }
 
     // Each stored entry holds every listing in a data center, so one read of many entries is
@@ -402,9 +481,13 @@ public sealed class TradeMarginCalculator(
     }
 
     /// <summary>Prices a prepared row from <paramref name="stored"/> market data, without fetching.</summary>
+    /// <param name="routes">
+    /// Market routes already walked for other rows of the same refresh; a route is reused only
+    /// while every market entry it was walked from is the same entry this row prices from.
+    /// </param>
     public static Task<TradeMarginCost> PriceAsync(PreparedRow row, TradeMarginMarketScope? scope,
         IReadOnlyDictionary<(int itemId, string dataCenter), CachedMarketData> stored, TradeMarginPricing? pricing,
-        CancellationToken ct = default)
+        CancellationToken ct = default, TradeMarginRouteCache? routes = null)
     {
         if (row.Issue != null)
         {
@@ -416,7 +499,7 @@ public sealed class TradeMarginCalculator(
         var entries = pairs.Where(stored.ContainsKey).ToDictionary(pair => pair, pair => stored[pair]);
         var evidence = new MarketEvidenceSet(entries, pairs, scope.FetchScope, scope.DataCenters,
             scope.SelectedDataCenter, scope.Region, maxAge: null, fetchedCount: 0, DateTime.UtcNow);
-        return row.Price(evidence, pricing ?? TradeMarginPricing.None, ct);
+        return row.Price(evidence, pricing ?? TradeMarginPricing.None, routes, ct);
     }
 
     /// <summary>Reprices a row for new company inputs from the evidence it was priced with.</summary>
@@ -433,6 +516,44 @@ public sealed class TradeMarginCalculator(
         cost.Basis is { } basis ? await basis.DescribeAsync(pricing, ct) : null;
 
     private sealed class ItemDataUnavailableException : Exception;
+}
+
+/// <summary>
+/// Market routes walked during one Margins refresh, shared across its rows so a material many
+/// rows use (crystals, ingots, precrafts) is analyzed once per quantity and pricing policy. An
+/// entry is reused only while the market entries it was walked from (by reference), the scope
+/// and the vendor price all match, so newly fetched data always walks the route again.
+/// </summary>
+public sealed class TradeMarginRouteCache
+{
+    internal sealed record Entry(CachedMarketData?[] Evidence, decimal? Vendor, object Route);
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(int ItemId, int Quantity, string Policy, string Scope), Entry> _routes = new();
+
+    internal bool TryGet((int ItemId, int Quantity, string Policy, string Scope) key, CachedMarketData?[] evidence, decimal? vendor,
+        out object route)
+    {
+        if (_routes.TryGetValue(key, out var entry) && entry.Vendor == vendor && entry.Evidence.Length == evidence.Length)
+        {
+            var same = true;
+            for (var index = 0; index < evidence.Length && same; index++)
+            {
+                same = ReferenceEquals(entry.Evidence[index], evidence[index]);
+            }
+
+            if (same)
+            {
+                route = entry.Route;
+                return true;
+            }
+        }
+
+        route = null!;
+        return false;
+    }
+
+    internal void Set((int ItemId, int Quantity, string Policy, string Scope) key, CachedMarketData?[] evidence, decimal? vendor, object route) =>
+        _routes[key] = new(evidence, vendor, route);
 }
 
 internal sealed record MarginRecipe(int Yield, List<(int Id, int Amount)> Inputs);
@@ -529,6 +650,18 @@ public sealed class TradeMarginBasis
     private readonly Walked _walked;
     private readonly int _units;
     private readonly bool _includeRootMarket;
+    // Routes shared across the rows of one refresh; only while the first price is computed.
+    private TradeMarginRouteCache? _shared;
+    private string? _scopeKey;
+
+    // Margins projects only the minimum-upfront-cost plan, so the bulk-value ranks and the
+    // scope price bands are never built.
+    private static readonly MarketAnalysisExecutionOptions MarginsAnalysis = new()
+    {
+        YieldEveryItems = 0,
+        ProgressEveryItems = 0,
+        IncludeSecondaryLensesAndBands = false
+    };
 
     /// <summary>Routes already walked, shared by every batch size priced from this evidence.</summary>
     private sealed class Walked
@@ -538,10 +671,14 @@ public sealed class TradeMarginBasis
     }
 
     internal TradeMarginBasis(MarginTree tree, MarketEvidenceSet evidence, IReadOnlyDictionary<int, decimal> vendors,
-        MarketShoppingService shopping, int batchSize, bool includeRootMarket = false)
+        MarketShoppingService shopping, int batchSize, bool includeRootMarket = false, TradeMarginRouteCache? shared = null)
         : this(tree, evidence, vendors, shopping, batchSize, new(), includeRootMarket)
     {
+        _shared = shared;
     }
+
+    /// <summary>Stops consulting the refresh's shared routes; later reprices use this basis's own.</summary>
+    internal void DetachSharedRoutes() => _shared = null;
 
     private TradeMarginBasis(MarginTree tree, MarketEvidenceSet evidence, IReadOnlyDictionary<int, decimal> vendors,
         MarketShoppingService shopping, int batchSize, Walked walked, bool includeRootMarket)
@@ -928,6 +1065,25 @@ public sealed class TradeMarginBasis
             return cached;
         }
 
+        // Another row of this refresh walked the same route from the very same entries.
+        CachedMarketData?[]? sharedEvidence = null;
+        (int, int, string, string) sharedKey = default;
+        decimal? sharedVendor = _vendors.TryGetValue(id, out var knownVendor) ? knownVendor : null;
+        if (_shared != null)
+        {
+            _scopeKey ??= $"{_evidence.Scope}|{string.Join(",", _evidence.DataCenters)}";
+            sharedKey = (id, quantity, pricing.RouteKey, _scopeKey);
+            sharedEvidence = _evidence.DataCenters
+                .Select(dataCenter => _evidence.Entries.GetValueOrDefault((id, dataCenter))).ToArray();
+            if (_shared.TryGet(sharedKey, sharedEvidence, sharedVendor, out var shared) && shared is MarketRoute sharedRoute)
+            {
+                // Only the sold item keeps its projected plan.
+                var reused = id == RootId ? sharedRoute : sharedRoute with { Projected = null };
+                _walked.Markets[key] = reused;
+                return reused;
+            }
+        }
+
         var policy = pricing.Policy;
         var entries = _evidence.GetEntriesForItem(id);
         var ages = new Dictionary<string, DateTime?>(StringComparer.OrdinalIgnoreCase);
@@ -966,7 +1122,7 @@ public sealed class TradeMarginBasis
             {
                 Evidence = _evidence,
                 Items = [new MaterialAggregate { ItemId = id, Name = name, TotalQuantity = quantity }]
-            }, ct: ct)).Single(entry => entry.ItemId == id);
+            }, ct: ct, executionOptions: MarginsAnalysis)).Single(entry => entry.ItemId == id);
             var plan = await ladder.ProjectToShoppingPlanAsync(analysis, MarketAcquisitionLens.MinimumUpfrontCost, ct: ct);
             // One analysis and one route search are tens of milliseconds each; let the page render between them.
             await MainThreadYield.Async(ct);
@@ -1024,9 +1180,16 @@ public sealed class TradeMarginBasis
                 await MainThreadYield.Async(ct);
             }
 
-            route = new(covering, directional, listed, age, vendorBlend, id == RootId ? plan : null, ages);
+            route = new(covering, directional, listed, age, vendorBlend, plan, ages);
         }
 
+        if (sharedEvidence != null)
+        {
+            _shared?.Set(sharedKey, sharedEvidence, sharedVendor, route);
+        }
+
+        // Only the sold item keeps its projected plan.
+        route = id == RootId ? route : route with { Projected = null };
         _walked.Markets[key] = route;
         return route;
     }

@@ -59,7 +59,7 @@
                                  Values="@RegionValues" ValuesChanged="SaveRegionsAsync"
                                  Options="@RegionOptions" ClearOptionLabel="Commission scope" SummaryText="@ScopeSummary"
                                  Disabled="@(_profile == null)" />
-        <button type="button" class="margin-button" disabled="@Refreshing" @onclick="RefreshAsync">@(Refreshing ? "Refreshing…" : "↻ Refresh prices")</button>
+        <button type="button" class="margin-button" disabled="@Refreshing" @onclick="RefreshAsync">@(Refreshing ? RefreshingText : "↻ Refresh prices")</button>
     </div>
     <div @ref="_tableWrap" class="margins-table-wrap @Glass("table")">
         <WebDataTable TItem="MarginRow" TColumnId="Column" Items="@SortedRows" Columns="@Columns"
@@ -123,6 +123,11 @@
     // Background price update: one job at a time. Rows in _forceFetch refetch every pair
     // (Refresh prices); other rows refetch only pairs older than the Margins reuse window.
     private readonly HashSet<RowKey> _forceFetch = [];
+    // Rows queued by the last Refresh prices, for the progress shown on the button.
+    private int _refreshTotal;
+    // Rows prepared, fetched and committed together: one store read, one Universalis request
+    // per data center chunk, and one render per wave instead of per row.
+    private const int StageWaveSize = 16;
     private CancellationTokenSource? _priceJob;
     private (Guid? Company, TradeMarginMarketScope? Scope) _priceJobScope;
     private bool _priceAgain;
@@ -147,6 +152,9 @@
     private readonly Dictionary<(Guid Company, RowKey Key, TradeMarginMarketScope Scope), ScopeFigures> _scopeFigures = [];
     private const int ScopeFiguresLimit = 2000;
     private bool Refreshing => _forceFetch.Count > 0;
+    private string RefreshingText => _refreshTotal > 0
+        ? $"Refreshing {Math.Clamp(_refreshTotal - _forceFetch.Count, 0, _refreshTotal):N0}/{_refreshTotal:N0}…"
+        : "Refreshing…";
     private decimal Rate => _profile == null ? 0 : TradePaymentPolicyNormalizer.Normalize(_profile.PaymentPolicy).LaborGilPerSynth;
     private TradeMarginPricing Pricing => new(Rate, _profile?.MaterialSources ?? [], _profile?.MaterialPricingPolicy);
     /// <summary>The material pricing policy settings every market route depends on.</summary>
@@ -243,12 +251,20 @@
         get
         {
             var rows = _rows.Where(row => row.Mode == _mode).ToArray();
-            return _sort.Column == null ? rows :
-                (_sort.Descending ? rows.OrderBy(row => SortValue(row) == null).ThenByDescending(SortValue)
-                    : rows.OrderBy(row => SortValue(row) == null).ThenBy(SortValue)).ToArray();
+            if (_sort.Column == null) return rows;
+            // Each row's sort value is computed once, not once per ordering key.
+            var keyed = rows.Select(row => (Row: row, Value: SortValue(row))).ToArray();
+            var ordered = keyed.OrderBy(entry => entry.Value == null);
+            return (_sort.Descending ? ordered.ThenByDescending(entry => entry.Value) : ordered.ThenBy(entry => entry.Value))
+                .Select(entry => entry.Row).ToArray();
         }
     }
-    private IReadOnlyList<WebTableColumn<MarginRow, Column>> Columns =>
+    // Columns read every value at render time, so one set per mode is built once and reused.
+    private IReadOnlyList<WebTableColumn<MarginRow, Column>>? _sellColumns, _sourceColumns;
+    private IReadOnlyList<WebTableColumn<MarginRow, Column>> Columns => _mode == TradeMarginMode.Source
+        ? _sourceColumns ??= BuildColumns()
+        : _sellColumns ??= BuildColumns();
+    private IReadOnlyList<WebTableColumn<MarginRow, Column>> BuildColumns() =>
     [
         new() { Id = Column.Item, Header = "Item", Size = new(268), CellTemplate = row => @<div class="item-cell">@if (ShowsExpander(row)) { <button type="button" class="expander" aria-expanded="@(_expanded.Contains(row.Key) ? "true" : "false")" aria-label="@(row.Name + " materials")" @onclick="() => ToggleExpandedAsync(row)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z" /></svg></button> } else { <span class="expander-space"></span> }<ItemIcon IconId="@(row.Cost?.IconId ?? 0)" Name="@row.Name" /><span title="@row.Name">@row.Name</span></div> },
         .. (_mode == TradeMarginMode.Sell ? new WebTableColumn<MarginRow, Column>[]
@@ -618,7 +634,7 @@
     private void RebuildRows(Dictionary<RowKey, MarginRow> previousRows, bool scopeChanged, bool companyChanged = false,
         bool preserveEdit = true)
     {
-        if (scopeChanged) _forceFetch.Clear();
+        if (scopeChanged) { _forceFetch.Clear(); _refreshTotal = 0; }
         if (companyChanged) _scopeFigures.Clear();
         var scope = MarginScope;
         var shown = new List<MarginRow>();
@@ -751,25 +767,53 @@
         }
         finally { foreach (var pair in pairs) _marketReads.Remove(pair); }
     }
-    /// <summary>Fresh Universalis data replaces what the session holds, for every scope.</summary>
+    /// <summary>
+    /// Fresh Universalis data replaces what the session holds, for every scope. A world the held
+    /// entry has newer evidence for keeps it, exactly as the browser's store merges the write, so
+    /// the prices shown match what is persisted. The merge works on a copy: always a new entry,
+    /// and never a change to a list someone else holds.
+    /// </summary>
     private void KeepFetched(IReadOnlyDictionary<(int itemId, string dataCenter), CachedMarketData> fetched)
     {
+        var retainedCutoffUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() -
+            (long)IndexedDbMarketCacheService.RetainedEvidenceMergeHorizon.TotalSeconds;
         foreach (var (pair, entry) in fetched)
         {
-            _marketCache[pair] = entry;
+            var kept = entry;
+            if (_marketCache.TryGetValue(pair, out var held) && held.FetchedAtUnix > retainedCutoffUnix &&
+                held.Worlds.Count > 0 && entry.Worlds.Count > 0)
+            {
+                kept = MarketEvidenceCacheMerger.PreferNewestWorldEvidence(held, new CachedMarketData
+                {
+                    ItemId = entry.ItemId,
+                    DataCenter = entry.DataCenter,
+                    FetchedAtUnix = entry.FetchedAtUnix,
+                    LastUploadTimeUnixMilliseconds = entry.LastUploadTimeUnixMilliseconds,
+                    DCAveragePrice = entry.DCAveragePrice,
+                    HQAveragePrice = entry.HQAveragePrice,
+                    Worlds = new List<CachedWorldData>(entry.Worlds)
+                });
+            }
+            _marketCache[pair] = kept;
             _marketChecked.Add(pair);
         }
     }
     /// <summary>Background order: rows someone waits on, then the mode on screen, then the other mode.</summary>
     private int Priority(MarginRow row) => _urgent.Contains(row.Key) ? 0 : row.Mode == _mode ? 1 : 2;
-    private RowKey? NextToStage() => _rows
+    /// <summary>The next rows to prepare and price from stored data, most wanted first.</summary>
+    private List<RowKey> NextStageWave(int maxCount) => _rows
         .Where(row => NeedsPricing(row) && !_staged.Contains(row.Key) && !_staging.ContainsKey(row.Key))
         .OrderBy(Priority).ThenBy(row => row.Cost == null ? 0 : 1)
-        .Select(row => (RowKey?)row.Key).FirstOrDefault();
-    private RowKey? NextToUpdate() => _rows
-        .Where(row => !_updated.Contains(row.Key) && !_staging.ContainsKey(row.Key))
+        .Take(maxCount).Select(row => row.Key).ToList();
+    /// <summary>
+    /// The next rows to bring up to date, most wanted first. A row still waiting to be prepared
+    /// this pass is not ready: it is staged by a later wave first.
+    /// </summary>
+    private List<RowKey> NextUpdateWave(int maxCount) => _rows
+        .Where(row => !_updated.Contains(row.Key) && !_staging.ContainsKey(row.Key) &&
+            (!NeedsPricing(row) || _staged.Contains(row.Key)))
         .OrderBy(Priority).ThenBy(row => Unpriced(row) ? 0 : 1)
-        .Select(row => (RowKey?)row.Key).FirstOrDefault();
+        .Take(maxCount).Select(row => row.Key).ToList();
     /// <summary>
     /// Queues every row without a figure to be prepared and priced from the market data the
     /// browser holds, whatever its age, and the background update to refetch what is due. Never
@@ -778,7 +822,11 @@
     private void QueuePricing(bool refresh)
     {
         if (_disposed) return;
-        if (refresh) foreach (var row in _rows) _forceFetch.Add(row.Key);
+        if (refresh)
+        {
+            foreach (var row in _rows) _forceFetch.Add(row.Key);
+            _refreshTotal = _forceFetch.Count;
+        }
         _staged.Clear();
         StartPriceUpdate();
     }
@@ -796,13 +844,14 @@
         _ = RunPriceUpdateAsync(job);
     }
     /// <summary>
-    /// Prepares and prices rows from stored data, then brings stored prices up to date, never
-    /// holding _gate while a row is prepared or Universalis answers. The next row is chosen
-    /// before every step, so switching mode or expanding a row moves it ahead, and a row added
-    /// mid-pass is priced from stored data before the next fetch. Each stored pair is read once
-    /// per visit and each item/data-center pair fetched at most once per pass; rows reprice in
-    /// place as their data lands (or as another row or scope brought it in), keeping expanded
-    /// rows and values being typed.
+    /// Prepares and prices rows from stored data and brings stored prices up to date, in
+    /// interleaved waves of up to <see cref="StageWaveSize"/> rows, never holding _gate while rows
+    /// are prepared or Universalis answers. Each wave stages the next rows (one store read for all
+    /// of them), then fetches what the next ready rows are due in one request and commits them
+    /// with one render. Waves are chosen afresh at every boundary, so switching mode or expanding
+    /// a row moves it ahead. Each stored pair is read once per visit and each item/data-center
+    /// pair fetched at most once per pass; market routes are shared across the rows of a pass.
+    /// Rows reprice in place as their data lands, keeping expanded rows and values being typed.
     /// </summary>
     private async Task RunPriceUpdateAsync(CancellationTokenSource job)
     {
@@ -817,61 +866,28 @@
                 var (company, scope) = _priceJobScope;
                 var forcedPass = _forceFetch.Count > 0;
                 var attempted = new HashSet<(int itemId, string dataCenter)>();
+                var routes = new TradeMarginRouteCache();
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (NextToStage() is { } next)
+                    var stageWave = NextStageWave(StageWaveSize);
+                    if (stageWave.Count > 0)
                     {
-                        _staged.Add(next);
-                        if (!await StageAsync(next, company, scope, ct)) return;
+                        _staged.UnionWith(stageWave);
+                        if (!await StageWaveAsync(stageWave, company, scope, routes, ct)) return;
                         await MainThreadYield.Async(ct);
-                        continue;
                     }
-                    if (NextToUpdate() is not { } key)
+                    var updateWave = NextUpdateWave(StageWaveSize);
+                    if (updateWave.Count == 0)
                     {
+                        if (stageWave.Count > 0) continue;
                         // A row still being prepared (on demand, or by a cancelled pass) is updated once it lands.
                         if (_staging.Count == 0) break;
                         await Task.WhenAny(_staging.Values);
                         continue;
                     }
-                    _updated.Add(key);
-                    var row = _rows.FirstOrDefault(candidate => candidate.Key == key);
-                    if (row?.Plan is not { Issue: null } plan || row.Market is not { } stored)
-                    {
-                        _forceFetch.Remove(key);
-                        _urgent.Remove(key);
-                        continue;
-                    }
-                    var forced = _forceFetch.Contains(key);
-                    var reuseCutoff = DateTime.UtcNow - MarketEvidencePolicyDefaults.AgingThreshold;
-                    var pairs = TradeMarginCalculator.Pairs(plan, scope);
-                    // The session's entry is the freshest, whichever row or scope brought it in.
-                    CachedMarketData? Freshest((int itemId, string dataCenter) pair) =>
-                        _marketCache.TryGetValue(pair, out var held) ? held : stored.GetValueOrDefault(pair);
-                    var due = pairs.Where(pair => !attempted.Contains(pair) &&
-                        (forced || Freshest(pair) is not { } entry || entry.FetchedAt <= reuseCutoff)).ToArray();
-                    if (due.Length > 0)
-                    {
-                        attempted.UnionWith(due);
-                        var result = await Calculator.FetchAsync(due, ct);
-                        KeepFetched(result.Stored);
-                        LogKeptPrices(result, stored);
-                    }
-                    var market = new Dictionary<(int itemId, string dataCenter), CachedMarketData>(stored);
-                    var updated = false;
-                    foreach (var pair in pairs)
-                    {
-                        if (!_marketCache.TryGetValue(pair, out var held) ||
-                            stored.TryGetValue(pair, out var priced) && ReferenceEquals(priced, held)) continue;
-                        market[pair] = held;
-                        updated = true;
-                    }
-                    if (updated || (Unpriced(row) && due.Length > 0))
-                    {
-                        if (!await ApplyUpdateAsync(key, plan, market, company, scope, ct)) return;
-                    }
-                    _urgent.Remove(key);
-                    if (forced && _forceFetch.Remove(key) && !_disposed) StateHasChanged();
+                    if (!await UpdateWaveAsync(updateWave, attempted, company, scope, routes, ct)) return;
+                    await MainThreadYield.Async(ct);
                 }
                 if (forcedPass && !_disposed) _lastCheckedUtc = DateTime.UtcNow;
             } while (_priceAgain && !ct.IsCancellationRequested);
@@ -884,10 +900,237 @@
             {
                 _priceJob = null;
                 _forceFetch.Clear();
+                _refreshTotal = 0;
                 if (!_disposed) StateHasChanged();
             }
             job.Dispose();
         }
+    }
+    /// <summary>
+    /// Brings one wave of prepared rows up to date: every pair they are due (once per pass) in one
+    /// fetch, then each row whose market data changed is repriced, and the wave lands under _gate
+    /// with one render. False when the company or scope changed.
+    /// </summary>
+    private async Task<bool> UpdateWaveAsync(IReadOnlyList<RowKey> keys, HashSet<(int itemId, string dataCenter)> attempted,
+        Guid? company, TradeMarginMarketScope? scope, TradeMarginRouteCache routes, CancellationToken ct)
+    {
+        _updated.UnionWith(keys);
+        var reuseCutoff = DateTime.UtcNow - MarketEvidencePolicyDefaults.AgingThreshold;
+        var rowsByKey = _rows.ToDictionary(row => row.Key);
+        var work = new List<(RowKey Key, MarginRow Row, TradeMarginCalculator.PreparedRow Plan,
+            Dictionary<(int itemId, string dataCenter), CachedMarketData> Stored, IReadOnlyList<(int itemId, string dataCenter)> Pairs,
+            bool Forced, bool Due)>();
+        var waveDue = new List<(int itemId, string dataCenter)>();
+        var waveStored = new Dictionary<(int itemId, string dataCenter), CachedMarketData>();
+        var settled = new List<RowKey>();
+        foreach (var key in keys)
+        {
+            if (!rowsByKey.TryGetValue(key, out var row) || row.Plan is not { Issue: null } plan || row.Market is not { } stored)
+            {
+                settled.Add(key);
+                continue;
+            }
+            var forced = _forceFetch.Contains(key);
+            var pairs = TradeMarginCalculator.Pairs(plan, scope);
+            // The session's entry is the freshest, whichever row or scope brought it in.
+            CachedMarketData? Freshest((int itemId, string dataCenter) pair) =>
+                _marketCache.TryGetValue(pair, out var held) ? held : stored.GetValueOrDefault(pair);
+            var due = pairs.Where(pair => !attempted.Contains(pair) &&
+                (forced || Freshest(pair) is not { } entry || entry.FetchedAt <= reuseCutoff)).ToArray();
+            attempted.UnionWith(due);
+            waveDue.AddRange(due);
+            foreach (var (pair, entry) in stored) waveStored.TryAdd(pair, entry);
+            work.Add((key, row, plan, stored, pairs, forced, due.Length > 0));
+        }
+        if (waveDue.Count > 0)
+        {
+            var result = await Calculator.FetchAsync(waveDue, ct);
+            KeepFetched(result.Stored);
+            LogKeptPrices(result, waveStored);
+        }
+
+        var pricing = Pricing;
+        var priced = new List<(RowKey Key, TradeMarginCalculator.PreparedRow Plan,
+            Dictionary<(int itemId, string dataCenter), CachedMarketData> Market, TradeMarginCost Cost)>();
+        var attempts = 0;
+        foreach (var item in work)
+        {
+            var market = new Dictionary<(int itemId, string dataCenter), CachedMarketData>(item.Stored);
+            var updated = false;
+            foreach (var pair in item.Pairs)
+            {
+                if (!_marketCache.TryGetValue(pair, out var held) ||
+                    item.Stored.TryGetValue(pair, out var previous) && ReferenceEquals(previous, held)) continue;
+                market[pair] = held;
+                updated = true;
+            }
+            if (!updated && !(Unpriced(item.Row) && item.Due)) continue;
+            try
+            {
+                priced.Add((item.Key, item.Plan, market,
+                    await TradeMarginCalculator.PriceAsync(item.Plan, scope, market, pricing, ct, routes)));
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                Log.LogWarning(ex, "Margins could not price item {ItemId} ({Mode}) from updated market data; stored prices kept",
+                    item.Key.ItemId, item.Key.Mode);
+            }
+            if (++attempts % 4 == 0) await MainThreadYield.Async(ct);
+        }
+
+        if (priced.Count > 0)
+        {
+            await _gate.WaitAsync(ct);
+            try
+            {
+                if (_disposed || _profile?.Id != company || MarginScope != scope) return false;
+                rowsByKey = _rows.ToDictionary(row => row.Key);
+                foreach (var (key, plan, market, cost) in priced)
+                {
+                    if (!rowsByKey.TryGetValue(key, out var row)) continue;
+                    row.Plan = plan;
+                    row.Market = market;
+                    SetCost(row, Named(row, await ToCurrentPricingAsync(cost, pricing, row, ct)));
+                }
+            }
+            finally { _gate.Release(); }
+        }
+
+        var forcedDone = false;
+        foreach (var key in settled) { forcedDone |= _forceFetch.Remove(key); _urgent.Remove(key); }
+        foreach (var item in work)
+        {
+            _urgent.Remove(item.Key);
+            if (item.Forced) forcedDone |= _forceFetch.Remove(item.Key);
+        }
+        if ((priced.Count > 0 || forcedDone) && !_disposed) StateHasChanged();
+        return true;
+    }
+    /// <summary>
+    /// Prepares a wave of rows and prices them from stored market data without holding _gate:
+    /// every row is prepared at once, the store is read once for all of them, and the results
+    /// land under _gate in one commit (only while the company and scope match, and only on rows
+    /// that still have no figure priced this session). False when the company or scope changed.
+    /// Each row is registered as being prepared until the wave lands, so on-demand staging and
+    /// the update waves wait on it instead of repeating it.
+    /// </summary>
+    private async Task<bool> StageWaveAsync(IReadOnlyList<RowKey> keys, Guid? company, TradeMarginMarketScope? scope,
+        TradeMarginRouteCache routes, CancellationToken ct)
+    {
+        var rowsByKey = _rows.ToDictionary(row => row.Key);
+        var rows = keys.Select(key => rowsByKey.GetValueOrDefault(key)).OfType<MarginRow>()
+            .Where(row => NeedsPricing(row) && !_staging.ContainsKey(row.Key)).ToList();
+        if (rows.Count == 0) return true;
+        var landed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        foreach (var row in rows) _staging[row.Key] = landed.Task;
+        bool? outcome = null;
+        Exception? error = null;
+        try
+        {
+            outcome = await StageWaveCoreAsync(rows, company, scope, routes, ct);
+            return outcome.Value;
+        }
+        catch (Exception ex) { error = ex; throw; }
+        finally
+        {
+            foreach (var row in rows)
+                if (_staging.TryGetValue(row.Key, out var registered) && ReferenceEquals(registered, landed.Task))
+                    _staging.Remove(row.Key);
+            if (outcome is { } value) landed.TrySetResult(value);
+            else if (error is OperationCanceledException) landed.TrySetCanceled();
+            else landed.TrySetException(error ?? new OperationCanceledException());
+        }
+    }
+    private async Task<bool> StageWaveCoreAsync(List<MarginRow> rows, Guid? company, TradeMarginMarketScope? scope,
+        TradeMarginRouteCache routes, CancellationToken ct)
+    {
+        var pricing = Pricing;
+        // Phase 1: every row without a reusable plan is prepared at once; one failing row fails alone.
+        var prepared = await Task.WhenAll(rows.Select(async row =>
+        {
+            try
+            {
+                var plan = row.Plan != null && Unpriced(row) ? row.Plan : await Calculator.PrepareAsync(row.ItemId, scope, ct, row.Batch,
+                    includeRootMarket: row.Mode == TradeMarginMode.Source);
+                return (Row: row, Plan: (TradeMarginCalculator.PreparedRow?)plan, Failure: (Exception?)null);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                return (Row: row, Plan: (TradeMarginCalculator.PreparedRow?)null, Failure: (Exception?)ex);
+            }
+        }));
+
+        // Phase 2: one store read for every pair the wave prices from.
+        var wavePairs = prepared.Where(entry => entry.Plan != null)
+            .SelectMany(entry => TradeMarginCalculator.Pairs(entry.Plan!, scope)).Distinct().ToArray();
+        Dictionary<(int itemId, string dataCenter), CachedMarketData> waveMarket = [];
+        Exception? readFailure = null;
+        try { waveMarket = await ReadMarketAsync(wavePairs, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { readFailure = ex; }
+
+        // Phase 3: price every ready row from what the store holds, letting the page render between rows.
+        var staged = new List<(MarginRow Row, TradeMarginCalculator.PreparedRow? Plan,
+            Dictionary<(int itemId, string dataCenter), CachedMarketData>? Market, TradeMarginCost? Cost, Exception? Failure)>();
+        var pricedCount = 0;
+        foreach (var (row, plan, prepareFailure) in prepared)
+        {
+            var failure = prepareFailure ?? (plan != null ? readFailure : null);
+            if (failure != null || plan == null)
+            {
+                staged.Add((row, null, null, null, failure));
+                continue;
+            }
+            var market = TradeMarginCalculator.Pairs(plan, scope).Where(waveMarket.ContainsKey).Distinct()
+                .ToDictionary(pair => pair, pair => waveMarket[pair]);
+            TradeMarginCost? cost = null;
+            try
+            {
+                // A row without stored data for some material in some data center of the scope
+                // waits for the update rather than showing a figure priced from part of the scope.
+                if (TradeMarginCalculator.HasMarketData(plan, scope, market))
+                {
+                    cost = await TradeMarginCalculator.PriceAsync(plan, scope, market, pricing, ct, routes);
+                    if (++pricedCount % 4 == 0) await MainThreadYield.Async(ct);
+                }
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                staged.Add((row, null, null, null, ex));
+                continue;
+            }
+            staged.Add((row, plan, market, cost, null));
+        }
+
+        // Failed rows still without a name look it up, all at once.
+        var names = await Task.WhenAll(staged.Select(entry => entry.Failure != null && entry.Row.ItemName == "Item"
+            ? LookupNameAsync(entry.Row.ItemId, ct) : Task.FromResult<string?>(null)));
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (_disposed || _profile?.Id != company || MarginScope != scope) return false;
+            var rowsByKey = _rows.ToDictionary(row => row.Key);
+            for (var index = 0; index < staged.Count; index++)
+            {
+                var (row, plan, market, cost, failure) = staged[index];
+                if (!rowsByKey.TryGetValue(row.Key, out var current) || !NeedsPricing(current)) continue;
+                if (failure != null)
+                {
+                    if (names[index] is { } name && current.ItemName == "Item") current.ItemName = name;
+                    current.Plan = null;
+                    MarkPricingFailed(current, failure);
+                }
+                else
+                {
+                    current.Plan = plan;
+                    current.Market = market;
+                    if (cost != null) SetCost(current, Named(current, await ToCurrentPricingAsync(cost, pricing, current, ct)));
+                }
+            }
+            StateHasChanged();
+            return true;
+        }
+        finally { _gate.Release(); }
     }
     /// <summary>
     /// Prepares one row and prices it from stored market data without holding _gate; the result
@@ -970,33 +1213,6 @@
         _updated.Remove(key);
         if (_priceJob == null) StartPriceUpdate();
         if (!_disposed) StateHasChanged();
-    }
-    /// <summary>Reprices one row from updated market data; false when the company or scope changed.</summary>
-    private async Task<bool> ApplyUpdateAsync(RowKey key, TradeMarginCalculator.PreparedRow plan,
-        Dictionary<(int itemId, string dataCenter), CachedMarketData> market, Guid? company, TradeMarginMarketScope? scope,
-        CancellationToken ct)
-    {
-        TradeMarginCost cost;
-        var pricing = Pricing;
-        try { cost = await TradeMarginCalculator.PriceAsync(plan, scope, market, pricing, ct); }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            Log.LogWarning(ex, "Margins could not price item {ItemId} ({Mode}) from updated market data; stored prices kept", key.ItemId, key.Mode);
-            return true;
-        }
-        await _gate.WaitAsync(ct);
-        try
-        {
-            if (_disposed || _profile?.Id != company || MarginScope != scope) return false;
-            var row = _rows.FirstOrDefault(candidate => candidate.Key == key);
-            if (row == null) return true;
-            row.Plan = plan;
-            row.Market = market;
-            SetCost(row, Named(row, await ToCurrentPricingAsync(cost, pricing, row, ct)));
-            StateHasChanged();
-            return true;
-        }
-        finally { _gate.Release(); }
     }
     /// <summary>
     /// Runs under _gate. Labor, material sources, the pricing policy or the batch size may have

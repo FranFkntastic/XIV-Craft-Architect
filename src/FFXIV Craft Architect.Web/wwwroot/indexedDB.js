@@ -16,7 +16,7 @@ const ENGINE_DB_VERSION = 1;
 const DB_NAME = LEGACY_DB_NAME;
 // Retained as the public compatibility value while callers move to schemaVersions.
 const DB_VERSION = LEGACY_DB_VERSION;
-const MODULE_REVISION = 32;
+const MODULE_REVISION = 33;
 const APPROXIMATE_MARKET_ENTRY_BYTES = 256 * 1024;
 const STORE_STORAGE_METADATA = 'storageMetadata';
 const STORE_PLANS = 'plans';
@@ -2104,6 +2104,94 @@ async function saveMarketDataBatch(entries) {
 }
 
 /**
+ * Merge and save multiple market data entries in one readwrite transaction.
+ * For each { key, data }, the stored entry is read and, while it is within the
+ * retained-evidence horizon (fetchedAtUnix > retainedCutoffUnix), any world whose
+ * stored evidence is strictly newer than the incoming world's replaces it. This is
+ * MarketEvidenceCacheMerger.PreferNewestWorldEvidence, done next to the store so the
+ * caller never reads entries back across interop before writing them.
+ * @param {Array<{key: string, data: object}>} entries
+ * @param {number} retainedCutoffUnix - Unix seconds; older stored entries are not merged
+ */
+async function mergeAndSaveMarketDataBatch(entries, retainedCutoffUnix) {
+    const database = await initMarketDatabase();
+    const batchEntries = entries || [];
+
+    if (batchEntries.length === 0) {
+        return true;
+    }
+
+    const sameWorld = (left, right) =>
+        left.worldId != null && right.worldId != null
+            ? left.worldId === right.worldId
+            : String(left.worldName ?? '').toLowerCase() === String(right.worldName ?? '').toLowerCase();
+    const evidenceTime = (world, fetchedAtUnix) =>
+        world.observedAtUnixMilliseconds ?? world.lastUploadTimeUnixMilliseconds ?? fetchedAtUnix * 1000;
+
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction([STORE_MARKET_CACHE], 'readwrite');
+        const store = transaction.objectStore(STORE_MARKET_CACHE);
+
+        transaction.oncomplete = () => {
+            console.log('[IndexedDB] Merged and saved market data batch:', batchEntries.length);
+            resolve(true);
+        };
+        transaction.onerror = () => {
+            console.error('[IndexedDB] Failed to merge and save market data batch:', transaction.error);
+            reject(transaction.error);
+        };
+        transaction.onabort = () => {
+            console.error('[IndexedDB] Market data merge batch transaction aborted:', transaction.error);
+            reject(transaction.error);
+        };
+
+        for (const batchEntry of batchEntries) {
+            const data = batchEntry?.data ?? batchEntry?.Data;
+            const key = batchEntry?.key ?? batchEntry?.Key ?? data?.key;
+            if (!key || !data) {
+                transaction.abort();
+                reject(new Error('Invalid market data batch entry.'));
+                return;
+            }
+
+            const incoming = {
+                key: key,
+                itemId: data.itemId,
+                dataCenter: data.dataCenter,
+                fetchedAtUnix: data.fetchedAtUnix,
+                lastUploadTimeUnixMilliseconds: data.lastUploadTimeUnixMilliseconds,
+                dcAvgPrice: data.dcAvgPrice,
+                hqAvgPrice: data.hqAvgPrice,
+                worlds: Array.isArray(data.worlds) ? data.worlds.slice() : []
+            };
+
+            const request = store.get(key);
+            request.onsuccess = () => {
+                const existing = request.result;
+                if (existing) {
+                    const existingUnix = getFetchedAtUnix(existing);
+                    const retainedWorlds = Array.isArray(existing.worlds) ? existing.worlds : [];
+                    if (existingUnix > retainedCutoffUnix && retainedWorlds.length > 0 && incoming.worlds.length > 0) {
+                        for (let index = 0; index < incoming.worlds.length; index++) {
+                            const incomingWorld = incoming.worlds[index];
+                            const retainedWorld = retainedWorlds.find(world => sameWorld(world, incomingWorld));
+                            if (retainedWorld &&
+                                evidenceTime(retainedWorld, existingUnix) > evidenceTime(incomingWorld, incoming.fetchedAtUnix)) {
+                                incoming.worlds[index] = retainedWorld;
+                            }
+                        }
+                    }
+                }
+                store.put(incoming);
+            };
+            request.onerror = () => {
+                console.error('[IndexedDB] Failed to read market data before merge for', key, request.error);
+            };
+        }
+    });
+}
+
+/**
  * Load market data from cache
  * Normalizes old format (fetchedAt string) to new format (fetchedAtUnix number)
  */
@@ -2501,6 +2589,7 @@ window.IndexedDB = {
     clearMarketCache,
     saveMarketData,
     saveMarketDataBatch,
+    mergeAndSaveMarketDataBatch,
     loadMarketData,
     loadMarketDataBulk,
     getMarketDataFreshness,
