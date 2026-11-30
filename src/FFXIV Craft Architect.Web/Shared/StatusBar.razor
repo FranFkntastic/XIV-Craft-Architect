@@ -2,11 +2,20 @@
 @inject AppState AppState
 @inject WorkerProjectionStore WorkerProjections
 @inject NavigationManager NavigationManager
+@inject CraftArchitectEngineHost EngineHost
 @implements IDisposable
 
 <div class="status-bar">
     <div class="status-left">
-        @if (IsBusy)
+        @if (IsEngineUnavailable)
+        {
+            <MudIcon Icon="@Icons.Material.Filled.Warning"
+                     Size="Size.Small"
+                     Color="Color.Warning"
+                     Class="status-icon" />
+            <span class="status-text engine-failed" title="@EngineHost.LastEngineFailure?.Message">@EngineStatusMessage</span>
+        }
+        else if (IsBusy)
         {
             <MudProgressCircular Size="Size.Small" Indeterminate="true" Color="Color.Primary" Class="status-spinner" />
         }
@@ -17,7 +26,10 @@
                      Color="Color.Success" 
                      Class="status-icon" />
         }
-        <span class="status-text @(IsBusy ? "busy" : "ready")">@StatusMessage</span>
+        @if (!IsEngineUnavailable || IsBusy)
+        {
+            <span class="status-text @(IsBusy ? "busy" : "ready")">@StatusMessage</span>
+        }
     </div>
     
     <div class="status-center">
@@ -101,6 +113,10 @@
         color: #aaa;
     }
     
+    .status-text.engine-failed {
+        color: #d4a73a;
+    }
+
     .status-text.busy {
         color: #d4a73a;
         font-weight: 500;
@@ -150,15 +166,26 @@
 </style>
 
 @code {
+    private bool IsEngineUnavailable =>
+        EngineHost.Health == EngineWorkerHealthStatus.Unavailable;
+    private bool IsEngineRestarting =>
+        EngineHost.Health == EngineWorkerHealthStatus.Restarting;
+    private string EngineStatusMessage =>
+        EngineHost.LastEngineFailure?.Threshold is { Length: > 0 } threshold
+            ? $"Engine unavailable · {threshold}"
+            : "Engine unavailable";
     private bool IsBusy =>
         AppState.IsBusy ||
+        IsEngineRestarting ||
         WorkerProjections.Operation?.IsActive == true;
     private string StatusMessage =>
         AppState.IsBusy
             ? AppState.StatusMessage
             : WorkerProjections.Operation is { IsActive: true } operation
                 ? operation.StatusMessage
-                : "Ready";
+                : IsEngineRestarting
+                    ? "Restarting engine..."
+                    : "Ready";
     private bool HasActivePlanContext =>
         WorkerProjections.Shell.HasSession &&
         (WorkerProjections.Shell.RootItemCount > 0 ||
@@ -181,6 +208,7 @@
     {
         AppState.OnStateChanged += OnAppStateChanged;
         WorkerProjections.Changed += OnStatusChanged;
+        EngineHost.EngineHealthChanged += OnStatusChanged;
         NavigationManager.LocationChanged += OnLocationChanged;
     }
 
@@ -206,6 +234,7 @@
     {
         AppState.OnStateChanged -= OnAppStateChanged;
         WorkerProjections.Changed -= OnStatusChanged;
+        EngineHost.EngineHealthChanged -= OnStatusChanged;
         NavigationManager.LocationChanged -= OnLocationChanged;
     }
 }

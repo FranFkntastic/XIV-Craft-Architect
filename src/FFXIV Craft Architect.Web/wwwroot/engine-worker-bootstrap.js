@@ -7,11 +7,29 @@ const relayRetryMilliseconds = 500;
 const relayAcknowledgementTimeoutMilliseconds = 2000;
 const completedRequestRetentionMilliseconds = 30000;
 const maximumRememberedRequests = 128;
+// Physical Worker supervision. These are built-in recovery defaults, not settings.
+const workerStartupTimeoutMilliseconds = 45000;
+const workerStartupAttempts = 3;
+const workerRestartBackoffMilliseconds = [1000, 4000];
+const workerHealthIntervalMilliseconds = 5000;
+const workerUnresponsiveMilliseconds = 60000;
+const workerStalledCommandMilliseconds = 60000;
+const leaseCooldownMilliseconds = 30000;
+const followerDistrustMilliseconds = 10000;
+const faultInjectionStorageKey = "craft-architect-engine-fault";
+// Survives controller replacement in this tab so a restart loop stays bounded.
+const supervisorStates = new Map();
 
-export function createEngineWorker(workerUrl = "engine-worker.js?v=3", workspaceId = defaultWorkspaceId) {
+export function createEngineWorker(
+    workerUrl = "engine-worker.js?v=4",
+    workspaceId = defaultWorkspaceId,
+    faultMode = null) {
     const normalizedWorkspaceId = normalizeWorkspaceId(workspaceId);
     const resolvedWorkerUrl = new URL(workerUrl, document.baseURI);
     resolvedWorkerUrl.searchParams.set("workspace", normalizedWorkspaceId);
+    if (typeof faultMode === "string" && faultMode.length > 0) {
+        resolvedWorkerUrl.searchParams.set("fault", faultMode);
+    }
     const worker = new Worker(resolvedWorkerUrl, {
         type: "module",
         name: `craft-architect-engine-${normalizedWorkspaceId}`
@@ -50,7 +68,7 @@ export function createEngineWorker(workerUrl = "engine-worker.js?v=3", workspace
 
 export function createEngineWorkerController(
     callback,
-    workerUrl = "engine-worker.js?v=3",
+    workerUrl = "engine-worker.js?v=4",
     workspaceId = defaultWorkspaceId,
     requestFreshAuthority = false)
 {
@@ -87,6 +105,17 @@ export function createEngineWorkerController(
     let reportWorkerError = null;
     let heartbeatTimer = null;
     let retryTimer = null;
+    let leaseStealActive = false;
+    // Leader-side supervision of the physical Worker.
+    const supervisor = getSupervisorState(normalizedWorkspaceId);
+    let physicalWorkerState = "stopped";
+    let startupTimer = null;
+    let respawnTimer = null;
+    let healthTimer = null;
+    let healthNonce = 0;
+    let healthOutstanding = null;
+    // Follower-side view of the leader's Worker health.
+    let leaderUnhealthySince = 0;
 
     channel.addEventListener("message", receiveCoordinationMessage);
     window.addEventListener("pagehide", disposeForPageExit);
@@ -120,9 +149,10 @@ export function createEngineWorkerController(
         switch (message.type) {
             case "leader-heartbeat":
                 observeLeader(message.leaderEpoch);
+                judgeLeaderHealth(message);
                 break;
             case "ping-request":
-                if (isLeader()) {
+                if (holdsLease()) {
                     answerPing(message.fromClientId, message.generation);
                 }
                 break;
@@ -132,8 +162,16 @@ export function createEngineWorkerController(
                 }
                 break;
             case "authority-restart-request":
-                if (isLeader()) {
+                if (holdsLease()) {
                     retirePhysicalAuthority();
+                }
+                break;
+            case "engine-event":
+                dispatchEngineEventToDotNet(message.event);
+                break;
+            case "inject-fault-request":
+                if (isLeader()) {
+                    injectLiveFault(message.mode);
                 }
                 break;
             case "command-accepted":
@@ -198,7 +236,10 @@ export function createEngineWorkerController(
     }
 
     function requestLease() {
-        if (disposed || leaseRequestActive || isLeader()) return;
+        if (disposed || leaseRequestActive || leaseStealActive || holdsLease()) return;
+        // A tab whose Worker exhausted its startup attempts steps aside so
+        // another tab can try; it competes again once the cooldown ends.
+        if (Date.now() < supervisor.leaseCooldownUntil) return;
         leaseRequestActive = true;
         navigator.locks.request(
             lockName,
@@ -207,25 +248,92 @@ export function createEngineWorkerController(
                 if (!lock || disposed) return;
                 await holdLeaderLease();
             })
-            .catch(error => reportCoordinationError("lease-error", error))
+            .catch(handleLeaseRequestFailure)
             .finally(() => {
                 leaseRequestActive = false;
             });
+    }
+
+    // Takes the engine lease from a leader whose Worker is unhealthy (or on a
+    // manual restart). The previous holder's request rejects with AbortError.
+    function stealLease(reason) {
+        if (disposed || leaseStealActive || holdsLease()) return;
+        leaseStealActive = true;
+        console.warn(`[EngineWorker] Taking over the engine lease: ${reason}`);
+        navigator.locks.request(
+            lockName,
+            { mode: "exclusive", steal: true },
+            async lock => {
+                if (!lock || disposed) return;
+                await holdLeaderLease();
+            })
+            .catch(handleLeaseRequestFailure)
+            .finally(() => {
+                leaseStealActive = false;
+            });
+    }
+
+    function handleLeaseRequestFailure(error) {
+        if (error?.name === "AbortError") {
+            // Another tab stole the lease: this tab's Worker no longer owns the
+            // engine. Fail its in-flight commands instead of letting them hang.
+            if (holdsLease()) {
+                failInFlightCommands(
+                    "engine-restarted",
+                    "Calculation engine restarted: another tab took over the engine.");
+                retirePhysicalAuthority();
+            }
+            return;
+        }
+        reportCoordinationError("lease-error", error);
     }
 
     async function holdLeaderLease() {
         localLeaderEpoch = crypto.randomUUID();
         observedLeaderEpoch = localLeaderEpoch;
         observedLeaderAt = Date.now();
+        leaderUnhealthySince = 0;
+        heartbeatTimer = window.setInterval(
+            announceLeadership,
+            leaderHeartbeatMilliseconds);
+        healthTimer = window.setInterval(
+            runWorkerHealthCheck,
+            workerHealthIntervalMilliseconds);
+        spawnPhysicalWorker();
+        announceLeadership();
+
+        await new Promise(resolve => {
+            releaseLease = resolve;
+        });
+        releaseLease = null;
+        stopPhysicalWorker();
+        localLeaderEpoch = null;
+    }
+
+    function spawnPhysicalWorker() {
+        respawnTimer = null;
+        if (disposed || !holdsLease() || workerController) return;
         physicalWorkerGeneration++;
         physicalWorkerCapability = null;
+        physicalWorkerState = "starting";
+        healthOutstanding = null;
+        const generation = physicalWorkerGeneration;
 
         workerController = createEngineWorker(
             workerUrl,
-            normalizedWorkspaceId);
+            normalizedWorkspaceId,
+            consumeScheduledFault(normalizedWorkspaceId));
         unsubscribeWorker = workerController.subscribe(routePhysicalWorkerMessage);
         reportWorkerError = event => {
             const message = event?.message ?? "The Worker emitted an unstructured error.";
+            if (physicalWorkerState === "starting") {
+                handleWorkerFailure({
+                    code: "engine-startup-failed",
+                    reason: `the Worker script failed to load (${event.type}: ${message})`,
+                    threshold: "Worker script error during startup"
+                });
+                return;
+            }
             callback.invokeMethodAsync("ReceiveError", event.type, message).catch(() => {});
             postCoordination({
                 type: "worker-error",
@@ -236,34 +344,257 @@ export function createEngineWorkerController(
         };
         workerController.worker.addEventListener("error", reportWorkerError);
         workerController.worker.addEventListener("messageerror", reportWorkerError);
-        heartbeatTimer = window.setInterval(
-            announceLeadership,
-            leaderHeartbeatMilliseconds);
-        announceLeadership();
-        workerController.ping(physicalWorkerGeneration);
-
-        await new Promise(resolve => {
-            releaseLease = resolve;
-        });
-        releaseLease = null;
-        stopPhysicalWorker();
-        localLeaderEpoch = null;
+        startupTimer = window.setTimeout(() => {
+            startupTimer = null;
+            if (physicalWorkerState !== "starting" || generation !== physicalWorkerGeneration) return;
+            handleWorkerFailure({
+                code: "engine-startup-timeout",
+                reason: `the Worker did not report a managed runtime within ${seconds(workerStartupTimeoutMilliseconds)}`,
+                threshold: `startup timeout ${seconds(workerStartupTimeoutMilliseconds)}`
+            });
+        }, workerStartupTimeoutMilliseconds);
+        workerController.ping(generation);
+        // Commands this tab issued while no Worker existed were posted to the
+        // channel with no leader to accept them; hand them to the new Worker.
+        for (const relay of pendingRelays.values()) {
+            if (relay.acceptedEpoch !== localLeaderEpoch) {
+                sendRelay(relay);
+            }
+        }
     }
 
     function announceLeadership() {
-        if (!isLeader()) return;
+        if (!holdsLease()) return;
         observedLeaderAt = Date.now();
         postCoordination({
             type: "leader-heartbeat",
-            leaderEpoch: localLeaderEpoch
+            leaderEpoch: localLeaderEpoch,
+            workerHealth: describeWorkerHealth(),
+            lastFailureCode: supervisor.lastFailure?.code ?? null
         });
     }
 
-    function stopPhysicalWorker() {
-        if (heartbeatTimer !== null) {
-            window.clearInterval(heartbeatTimer);
-            heartbeatTimer = null;
+    function describeWorkerHealth() {
+        if (physicalWorkerState === "ready" &&
+            healthOutstanding &&
+            Date.now() - healthOutstanding.sentAt >= workerUnresponsiveMilliseconds &&
+            requestOwners.size > 0) {
+            return "unresponsive";
         }
+        return physicalWorkerState;
+    }
+
+    function judgeLeaderHealth(message) {
+        if (holdsLease()) return;
+        const unhealthy = message.workerHealth === "unresponsive" ||
+            message.workerHealth === "failed";
+        if (!unhealthy) {
+            leaderUnhealthySince = 0;
+            return;
+        }
+        const now = Date.now();
+        if (leaderUnhealthySince === 0) {
+            leaderUnhealthySince = now;
+            return;
+        }
+        if (now - leaderUnhealthySince >= followerDistrustMilliseconds) {
+            leaderUnhealthySince = 0;
+            stealLease(
+                `the leader has reported its Worker ${message.workerHealth} for ` +
+                `${seconds(followerDistrustMilliseconds)}`);
+        }
+    }
+
+    function runWorkerHealthCheck() {
+        if (disposed || !isLeader() || physicalWorkerState !== "ready") return;
+        const now = Date.now();
+        if (healthOutstanding) {
+            const waited = now - healthOutstanding.sentAt;
+            if (waited >= workerUnresponsiveMilliseconds && requestOwners.size > 0) {
+                handleWorkerFailure({
+                    code: "engine-unresponsive",
+                    reason: `the Worker did not answer a health check for ${seconds(waited)} ` +
+                        `with ${requestOwners.size} command(s) pending`,
+                    threshold: `no health reply within ${seconds(workerUnresponsiveMilliseconds)}`
+                });
+            }
+            return;
+        }
+        healthOutstanding = { nonce: ++healthNonce, sentAt: now };
+        workerController.send({
+            protocolVersion: "4",
+            kind: "health",
+            generation: physicalWorkerGeneration,
+            nonce: healthOutstanding.nonce,
+            executionId: null,
+            transactionId: null,
+            payload: null
+        });
+    }
+
+    function receiveWorkerHealth(identity) {
+        const health = identity.payload ?? {};
+        if (identity.generation !== physicalWorkerGeneration ||
+            healthOutstanding?.nonce !== health.nonce) {
+            return;
+        }
+        healthOutstanding = null;
+        if (health.ok !== true) {
+            handleWorkerFailure({
+                code: "engine-runtime-failed",
+                reason: `the managed runtime failed its health check (${health.error ?? "no detail"})`,
+                threshold: "managed runtime health check failed"
+            });
+            return;
+        }
+        if (health.sessionFaulted === true) {
+            handleWorkerFailure({
+                code: "engine-session-faulted",
+                reason: `a failed plan write left the Worker session unusable (${health.sessionFault ?? "no detail"})`,
+                threshold: "session faulted after a failed durable write"
+            });
+            return;
+        }
+        if (Number.isFinite(health.oldestCommandAgeMilliseconds) &&
+            health.oldestCommandAgeMilliseconds >= workerStalledCommandMilliseconds) {
+            handleWorkerFailure({
+                code: "engine-command-stalled",
+                reason: `${health.oldestCommandKind ?? "a command"} has not finished after ` +
+                    `${seconds(health.oldestCommandAgeMilliseconds)} while the Worker was otherwise idle`,
+                threshold: `command stalled ${seconds(workerStalledCommandMilliseconds)}`
+            });
+        }
+    }
+
+    // One recovery path for every physical Worker failure: record it, fail the
+    // commands it held, replace the Worker with bounded backoff, and step aside
+    // when startup keeps failing so another tab can take the lease.
+    function handleWorkerFailure(failure, options = {}) {
+        if (disposed || !holdsLease() || (!workerController && options.manual !== true)) return;
+        const startupFailure = options.manual !== true && physicalWorkerState === "starting";
+        if (startupFailure) {
+            supervisor.consecutiveStartupFailures++;
+        } else {
+            supervisor.consecutiveStartupFailures = 0;
+        }
+        const attempt = Math.max(1, supervisor.consecutiveStartupFailures);
+        const exhausted = startupFailure &&
+            supervisor.consecutiveStartupFailures >= workerStartupAttempts;
+        const record = {
+            code: exhausted ? "engine-startup-exhausted" : failure.code,
+            cause: failure.code,
+            reason: failure.reason,
+            threshold: exhausted
+                ? `${workerStartupAttempts} consecutive startup failures (last: ${failure.threshold})`
+                : failure.threshold,
+            attempt,
+            maxAttempts: workerStartupAttempts,
+            outcome: exhausted ? "lease-released" : "restarting",
+            occurredAtUtc: new Date().toISOString(),
+            workspaceId: normalizedWorkspaceId,
+            workerGeneration: physicalWorkerGeneration,
+            pendingCommands: requestOwners.size
+        };
+        record.message = describeEngineFailure(record);
+        supervisor.lastFailure = record;
+        console.warn(`[EngineWorker] ${record.message}`, record);
+
+        failInFlightCommands(
+            exhausted ? "engine-unavailable" : "engine-restarted",
+            record.message,
+            record);
+        teardownPhysicalWorker();
+        publishEngineEvent({ kind: exhausted ? "failed" : "restarting", ...record });
+
+        if (exhausted) {
+            physicalWorkerState = "failed";
+            announceLeadership();
+            supervisor.consecutiveStartupFailures = 0;
+            supervisor.leaseCooldownUntil = Date.now() + leaseCooldownMilliseconds;
+            retirePhysicalAuthority();
+            return;
+        }
+        physicalWorkerState = "restarting";
+        const delay = startupFailure
+            ? workerRestartBackoffMilliseconds[
+                Math.min(attempt - 1, workerRestartBackoffMilliseconds.length - 1)]
+            : 0;
+        respawnTimer = window.setTimeout(spawnPhysicalWorker, delay);
+    }
+
+    function failInFlightCommands(code, message, failure = null) {
+        for (const [key, owner] of requestOwners) {
+            const terminal = {
+                protocolVersion: "4",
+                kind: "protocol-error",
+                generation: owner.logicalGeneration,
+                executionId: owner.executionId,
+                transactionId: owner.transactionId,
+                payload: {
+                    code,
+                    message,
+                    threshold: failure?.threshold ?? null,
+                    cause: failure?.cause ?? null
+                }
+            };
+            const remembered = rememberedRequests.get(owner.requestId);
+            if (remembered) {
+                remembered.terminalMessage = terminal;
+                remembered.completedAt = Date.now();
+            }
+            requestOwners.delete(key);
+            sendWorkerMessage(owner.clientId, owner.requestId, terminal);
+        }
+    }
+
+    function publishEngineEvent(event) {
+        dispatchEngineEventToDotNet(event);
+        postCoordination({ type: "engine-event", event });
+    }
+
+    function dispatchEngineEventToDotNet(event) {
+        if (!event || typeof event.kind !== "string") return;
+        callback.invokeMethodAsync("ReceiveEngineEvent", event).catch(() => {});
+    }
+
+    function restartEngine(reason) {
+        if (disposed) return;
+        supervisor.leaseCooldownUntil = 0;
+        supervisor.consecutiveStartupFailures = 0;
+        if (holdsLease()) {
+            if (respawnTimer !== null) {
+                window.clearTimeout(respawnTimer);
+                respawnTimer = null;
+            }
+            if (!workerController) {
+                spawnPhysicalWorker();
+                return;
+            }
+            handleWorkerFailure({
+                code: "engine-restarted-manually",
+                reason: reason || "Restart engine was requested",
+                threshold: "manual restart"
+            }, { manual: true });
+            return;
+        }
+        if (observedLeaderEpoch !== null) {
+            stealLease(reason || "Restart engine was requested");
+        } else {
+            requestLease();
+        }
+    }
+
+    function injectLiveFault(mode) {
+        if (mode !== "stall" || !workerController) return;
+        workerController.send({ kind: "inject-fault", mode });
+    }
+
+    function teardownPhysicalWorker() {
+        if (startupTimer !== null) {
+            window.clearTimeout(startupTimer);
+            startupTimer = null;
+        }
+        healthOutstanding = null;
         if (workerController) {
             if (reportWorkerError) {
                 workerController.worker.removeEventListener("error", reportWorkerError);
@@ -276,16 +607,37 @@ export function createEngineWorkerController(
         unsubscribeWorker = null;
         reportWorkerError = null;
         physicalWorkerCapability = null;
+    }
+
+    function stopPhysicalWorker() {
+        if (heartbeatTimer !== null) {
+            window.clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+        }
+        if (healthTimer !== null) {
+            window.clearInterval(healthTimer);
+            healthTimer = null;
+        }
+        if (respawnTimer !== null) {
+            window.clearTimeout(respawnTimer);
+            respawnTimer = null;
+        }
+        teardownPhysicalWorker();
+        physicalWorkerState = "stopped";
         pendingRemotePings.clear();
         requestOwners.clear();
     }
 
     function retirePhysicalAuthority() {
-        if (!isLeader()) return;
+        if (!holdsLease()) return;
         const release = releaseLease;
         localLeaderEpoch = null;
         stopPhysicalWorker();
         release?.();
+    }
+
+    function holdsLease() {
+        return localLeaderEpoch !== null;
     }
 
     function isLeader() {
@@ -430,7 +782,9 @@ export function createEngineWorkerController(
             requestOwners.set(key, {
                 clientId: message.fromClientId,
                 logicalGeneration: message.logicalGeneration,
-                requestId: message.requestId
+                requestId: message.requestId,
+                executionId: identity.executionId,
+                transactionId: identity.transactionId
             });
         }
         rememberRequest(message.requestId, {
@@ -478,7 +832,47 @@ export function createEngineWorkerController(
     function routePhysicalWorkerMessage(message) {
         const identity = extractWorkerIdentity(message);
         if (!identity) return;
+        if (identity.kind === "health") {
+            receiveWorkerHealth(identity);
+            return;
+        }
+        if (identity.kind === "protocol-error" &&
+            identity.payload?.code === "dotnet-host-not-loaded") {
+            handleWorkerFailure({
+                code: "engine-startup-failed",
+                reason: identity.payload?.message ?? "the managed runtime is not loaded",
+                threshold: "managed runtime not loaded"
+            });
+            return;
+        }
         if (identity.kind === "capability") {
+            if (identity.generation !== physicalWorkerGeneration) return;
+            if (identity.payload?.managedRuntimeReady !== true) {
+                // Never hand a dead runtime to clients: replace it instead.
+                handleWorkerFailure({
+                    code: "engine-startup-failed",
+                    reason: identity.payload?.managedRuntimeError ??
+                        "the managed runtime did not start",
+                    threshold: "managed runtime startup failed"
+                });
+                return;
+            }
+            if (startupTimer !== null) {
+                window.clearTimeout(startupTimer);
+                startupTimer = null;
+            }
+            physicalWorkerState = "ready";
+            supervisor.consecutiveStartupFailures = 0;
+            // Every tab learns the engine is serving again, including tabs that
+            // saw a different tab's Worker fail before this one took the lease.
+            publishEngineEvent({
+                kind: "ready",
+                code: null,
+                message: "Calculation engine is ready.",
+                occurredAtUtc: new Date().toISOString(),
+                workspaceId: normalizedWorkspaceId,
+                workerGeneration: physicalWorkerGeneration
+            });
             physicalWorkerCapability = identity;
             for (const generation of [...pendingPingGenerations]) {
                 answerPing(clientId, generation);
@@ -671,9 +1065,103 @@ export function createEngineWorkerController(
             requestPing(generation);
         },
         sendJson,
+        restartEngine,
+        injectFault(mode) {
+            if (disposed || mode !== "stall") return;
+            if (isLeader()) {
+                injectLiveFault(mode);
+            } else {
+                postCoordination({ type: "inject-fault-request", mode });
+            }
+        },
+        getDiagnostics() {
+            return {
+                leader: holdsLease(),
+                workerState: holdsLease() ? describeWorkerHealth() : null,
+                physicalWorkerGeneration,
+                pendingCommands: requestOwners.size,
+                pendingRelays: pendingRelays.size,
+                consecutiveStartupFailures: supervisor.consecutiveStartupFailures,
+                leaseCooldownRemainingMilliseconds:
+                    Math.max(0, supervisor.leaseCooldownUntil - Date.now()),
+                lastFailure: supervisor.lastFailure
+            };
+        },
         terminate,
         dispose: terminate
     };
+}
+
+// Developer Mode fault injection: the next `count` physical Workers this tab
+// spawns fail managed startup. Kept in sessionStorage so it survives the
+// controller replacement a failed startup can cause.
+export function scheduleEngineFault(mode, count = 1, workspaceId = defaultWorkspaceId) {
+    if (mode !== "startup") {
+        throw new TypeError("Only startup faults can be scheduled.");
+    }
+    const key = `${faultInjectionStorageKey}:${normalizeWorkspaceId(workspaceId)}`;
+    try {
+        sessionStorage.setItem(key, JSON.stringify({
+            mode,
+            remaining: Math.max(1, Math.min(10, Math.trunc(count)))
+        }));
+    } catch {
+        // Storage can be unavailable; the fault then simply does not fire.
+    }
+}
+
+// A manual restart is never gated: clear the cooldown and attempt count even
+// when this tab currently has no controller to ask.
+export function resetEngineSupervisor(workspaceId = defaultWorkspaceId) {
+    const state = getSupervisorState(normalizeWorkspaceId(workspaceId));
+    state.leaseCooldownUntil = 0;
+    state.consecutiveStartupFailures = 0;
+}
+
+function consumeScheduledFault(workspaceId) {
+    const key = `${faultInjectionStorageKey}:${workspaceId}`;
+    try {
+        const scheduled = JSON.parse(sessionStorage.getItem(key) ?? "null");
+        if (!scheduled || !(scheduled.remaining > 0)) return null;
+        scheduled.remaining--;
+        if (scheduled.remaining > 0) {
+            sessionStorage.setItem(key, JSON.stringify(scheduled));
+        } else {
+            sessionStorage.removeItem(key);
+        }
+        return scheduled.mode;
+    } catch {
+        return null;
+    }
+}
+
+function getSupervisorState(workspaceId) {
+    let state = supervisorStates.get(workspaceId);
+    if (!state) {
+        state = {
+            consecutiveStartupFailures: 0,
+            leaseCooldownUntil: 0,
+            lastFailure: null
+        };
+        supervisorStates.set(workspaceId, state);
+    }
+    return state;
+}
+
+function seconds(milliseconds) {
+    return `${Math.round(milliseconds / 1000)} s`;
+}
+
+function describeEngineFailure(record) {
+    if (record.outcome === "lease-released") {
+        return `Calculation engine unavailable: ${record.reason} ` +
+            `[${record.threshold}]. Another tab may take over; this tab retries in ` +
+            `${seconds(leaseCooldownMilliseconds)}.`;
+    }
+    const attempt = record.cause === "engine-restarted-manually" || record.attempt <= 1
+        ? ""
+        : ` (attempt ${record.attempt} of ${record.maxAttempts})`;
+    return `Calculation engine restarted${attempt}: ${record.reason} [${record.threshold}].`;
 }
 
 function retireLegacyAuthorities(workspaceId, clientId) {

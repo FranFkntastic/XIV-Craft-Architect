@@ -6,13 +6,30 @@ const workerModuleUrl = new URL(import.meta.url);
 const acceptanceMode = workerModuleUrl.searchParams.get("acceptance") === "true";
 const workspaceId = normalizeWorkspaceId(
     workerModuleUrl.searchParams.get("workspace") ?? "active");
+// Developer-only fault injection; the leader appends it when a test schedules one.
+const injectedStartupFault = workerModuleUrl.searchParams.get("fault") === "startup";
 let workerGeneration = null;
 let sessionBootstrapPromise = null;
 let sessionCommandQueue = Promise.resolve();
 let sessionFault = null;
+let injectedStall = false;
+let activeSessionCommand = null;
+const activeExecutions = new Map();
+const neverSettles = new Promise(() => {});
 
 self.onmessage = async event => {
     const message = event.data ?? {};
+    if (message.kind === "health") {
+        await answerHealth(message);
+        return;
+    }
+    if (message.kind === "inject-fault") {
+        if (message.mode === "stall") {
+            injectedStall = true;
+            console.warn("[EngineWorker] Developer fault injected: the worker now ignores health checks and stalls commands.");
+        }
+        return;
+    }
     if (message.kind === "ping") {
         if (message.protocolVersion !== protocolVersion ||
             !Number.isSafeInteger(message.generation) || message.generation <= 0) {
@@ -43,6 +60,7 @@ self.onmessage = async event => {
                 managedRuntimeReady: managedRuntime.ready,
                 managedRuntimeAssembly: managedRuntime.proof?.runtimeAssembly ?? null,
                 managedRuntimeProofHash: managedRuntime.proof?.proofHash ?? null,
+                managedRuntimeError: managedRuntime.ready ? null : managedRuntime.error,
                 workerInstanceId
             }
         });
@@ -96,8 +114,14 @@ self.onmessage = async event => {
         }
         const managedRuntime = await managedRuntimePromise;
         if (!managedRuntime.ready) {
-            postProtocolError(identity, "dotnet-host-not-loaded", "The managed engine Worker failed to start.");
+            postProtocolError(
+                identity,
+                "dotnet-host-not-loaded",
+                `The managed engine Worker failed to start: ${managedRuntime.error}`);
             return;
+        }
+        if (injectedStall) {
+            await neverSettles;
         }
         if (message.messageKind === "execute") {
             dispatchManagedExecutionJson(message.messageJson, identity, managedRuntime.host);
@@ -127,7 +151,10 @@ self.onmessage = async event => {
 
     const managedRuntime = await managedRuntimePromise;
     if (!managedRuntime.ready) {
-        postProtocolError(message, "dotnet-host-not-loaded", "The managed engine Worker failed to start.");
+        postProtocolError(
+            message,
+            "dotnet-host-not-loaded",
+            `The managed engine Worker failed to start: ${managedRuntime.error}`);
         return;
     }
     if (message.kind === "execute") {
@@ -145,6 +172,9 @@ const managedRuntimePromise = initializeManagedRuntime();
 
 async function initializeManagedRuntime() {
     try {
+        if (injectedStartupFault) {
+            throw new Error("Injected managed startup failure (Developer Mode fault injection).");
+        }
         const dotnetUrl = new URL("./_framework/dotnet.js", import.meta.url);
         const configUrl = new URL("./_framework/blazor.boot.json", import.meta.url);
         const { dotnet } = await import(dotnetUrl.href);
@@ -175,18 +205,72 @@ async function initializeManagedRuntime() {
         return { ready: true, runtime, host, proof };
     } catch (error) {
         console.error("Managed engine worker startup failed.", error);
-        return { ready: false, error: String(error) };
+        return { ready: false, error: error instanceof Error ? error.message : String(error) };
     }
 }
 
+// Liveness proof for the leader: answering requires a free event loop and a
+// managed runtime that still executes. A command that keeps running while the
+// loop answers is waiting on something that will not finish (IndexedDB, a lost
+// promise), so its age is reported for the leader to judge.
+async function answerHealth(message) {
+    if (injectedStall) {
+        return;
+    }
+    const managedRuntime = await managedRuntimePromise;
+    let ok = managedRuntime.ready;
+    let error = managedRuntime.ready ? null : managedRuntime.error;
+    if (ok) {
+        try {
+            JSON.parse(managedRuntime.host.GetRuntimeProofJson(runtimeProofChallenge));
+        } catch (managedError) {
+            ok = false;
+            error = `The managed runtime stopped answering: ${String(managedError)}`;
+        }
+    }
+    const now = performance.now();
+    let oldestCommand = null;
+    for (const active of [activeSessionCommand, ...activeExecutions.values()]) {
+        if (active && (!oldestCommand || active.startedAt < oldestCommand.startedAt)) {
+            oldestCommand = active;
+        }
+    }
+    self.postMessage({
+        protocolVersion,
+        kind: "health",
+        generation: message.generation,
+        executionId: null,
+        transactionId: null,
+        payload: {
+            nonce: message.nonce,
+            ok,
+            error,
+            sessionFaulted: sessionFault !== null,
+            sessionFault: sessionFault ? String(sessionFault) : null,
+            oldestCommandKind: oldestCommand?.kind ?? null,
+            oldestCommandAgeMilliseconds: oldestCommand
+                ? Math.round(now - oldestCommand.startedAt)
+                : 0,
+            workerInstanceId
+        }
+    });
+}
+
+function trackExecution(identity, kind, promise) {
+    const key = `${identity?.executionId ?? ""}:${identity?.transactionId ?? ""}`;
+    activeExecutions.set(key, { kind, startedAt: performance.now() });
+    promise.finally(() => activeExecutions.delete(key)).catch(() => {});
+    return promise;
+}
+
 function dispatchManagedExecution(message, host) {
-    host.ExecuteMessageJson(JSON.stringify(message))
+    trackExecution(message, "execute", host.ExecuteMessageJson(JSON.stringify(message)))
         .then(resultJson => self.postMessage(JSON.parse(resultJson)))
         .catch(error => postProtocolError(message, "managed-execution-rejected", String(error)));
 }
 
 function dispatchManagedExecutionJson(messageJson, identity, host) {
-    host.ExecuteMessageJson(messageJson)
+    trackExecution(identity, "execute", host.ExecuteMessageJson(messageJson))
         .then(resultJson => self.postMessage({
             kind: "managed-json",
             messageJson: resultJson,
@@ -237,6 +321,10 @@ function executeSessionCommand(messageJson, host) {
     // behind the entire durable transaction, not just its managed portion.
     const pending = sessionCommandQueue.then(async () => {
         if (sessionFault) throw sessionFault;
+        activeSessionCommand = {
+            kind: `session:${JSON.parse(messageJson).payload?.commandKind ?? "unknown"}`,
+            startedAt: performance.now()
+        };
         try {
             return await executeSessionCommandCore(messageJson, host);
         } catch (error) {
@@ -245,6 +333,8 @@ function executeSessionCommand(messageJson, host) {
             const kind = JSON.parse(messageJson).payload?.commandKind;
             if (kind === "replace" || kind?.startsWith("mutate-")) sessionFault = error;
             throw error;
+        } finally {
+            activeSessionCommand = null;
         }
     });
     sessionCommandQueue = pending.catch(() => {});

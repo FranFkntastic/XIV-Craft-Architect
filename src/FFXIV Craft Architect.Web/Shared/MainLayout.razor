@@ -15,6 +15,7 @@
 @inject WorkerProjectionStore WorkerProjections
 @inject WorkerSessionCoordinator WorkerSession
 @inject PlanLifecycleWorkflowService PlanLifecycle
+@inject CraftArchitectEngineHost EngineHost
 @inject IJSRuntime JSRuntime
 @inject HttpClient Http
 @inject ISnackbar Snackbar
@@ -234,6 +235,11 @@
                     <MudMenuItem OnClick="() => OpenSettingsAsync(SettingsSection.Diagnostics)" Icon="@Icons.Material.Filled.Troubleshoot">
                         Diagnostics
                     </MudMenuItem>
+                    <MudMenuItem OnClick="OnRestartEngine"
+                                 Icon="@Icons.Material.Filled.RestartAlt"
+                                 data-benchmark-id="tools-restart-engine">
+                        Restart engine
+                    </MudMenuItem>
                     @if (IsDebugToolsAvailable)
                     {
                         <MudDivider />
@@ -255,6 +261,24 @@
                                          Icon="@Icons.Material.Filled.Assignment"
                                          Style="padding-left: 32px;">
                                 Dump Recipe Plan Pricing State
+                            </MudMenuItem>
+                            <MudMenuItem OnClick="OnFailNextEngineStart"
+                                         Icon="@Icons.Material.Filled.ReportProblem"
+                                         Style="padding-left: 32px;"
+                                         data-benchmark-id="dev-engine-fail-start-once">
+                                Fail Next Engine Start
+                            </MudMenuItem>
+                            <MudMenuItem OnClick="OnExhaustEngineStarts"
+                                         Icon="@Icons.Material.Filled.ReportProblem"
+                                         Style="padding-left: 32px;"
+                                         data-benchmark-id="dev-engine-fail-start-exhaust">
+                                Fail Next 3 Engine Starts
+                            </MudMenuItem>
+                            <MudMenuItem OnClick="OnStallEngine"
+                                         Icon="@Icons.Material.Filled.HourglassDisabled"
+                                         Style="padding-left: 32px;"
+                                         data-benchmark-id="dev-engine-stall">
+                                Stall Engine
                             </MudMenuItem>
                         }
                     }
@@ -807,6 +831,47 @@
         }
     }
 
+    private async Task OnRestartEngine()
+    {
+        try
+        {
+            await EngineHost.RestartEngineAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Manual engine restart failed.");
+            Snackbar.Add($"Engine restart failed: {ex.Message}", Severity.Error);
+        }
+    }
+
+    private Task OnFailNextEngineStart() => OnInjectEngineFault("startup", 1);
+
+    private Task OnExhaustEngineStarts() => OnInjectEngineFault("startup", 3);
+
+    private Task OnStallEngine() => OnInjectEngineFault("stall", 1);
+
+    private async Task OnInjectEngineFault(string mode, int count)
+    {
+        if (!IsDebugToolsAvailable)
+        {
+            return;
+        }
+
+        try
+        {
+            await EngineHost.InjectEngineFaultAsync(mode, count);
+            if (mode == "startup")
+            {
+                // A scheduled startup fault fires on the next Worker spawn.
+                await EngineHost.RestartEngineAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            Snackbar.Add($"Engine fault injection failed: {ex.Message}", Severity.Error);
+        }
+    }
+
     private async Task OnDumpRecipePlanDiagnostics()
     {
         if (!IsDebugToolsAvailable)
@@ -827,6 +892,8 @@
                     SchemaVersion = 2,
                     ExportedAtUtc = exportedAt,
                     Revision = WorkerProjections.Shell.Revision,
+                    EngineHealth = EngineHost.Health.ToString(),
+                    LastEngineFailure = EngineHost.LastEngineFailure,
                     Session = stored,
                     Recipe = WorkerProjections.Recipe,
                     Acquisition = WorkerProjections.Acquisition,

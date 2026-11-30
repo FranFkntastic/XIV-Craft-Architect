@@ -123,6 +123,7 @@ public sealed class EngineWorkerClient : IAsyncDisposable
     private readonly TimeSpan _cancellationTimeout;
     private readonly TimeSpan _responseTimeoutDuration;
     private readonly TimeSpan _transportTimeout;
+    private readonly TimeSpan _startupTimeout;
     private TaskCompletionSource<EngineComputationResult>? _completion;
     private EngineRequestEnvelope? _request;
     private WorkerExecutionIdentity? _execution;
@@ -148,15 +149,18 @@ public sealed class EngineWorkerClient : IAsyncDisposable
         IEngineWorkerTransport transport,
         TimeSpan? cancellationTimeout = null,
         TimeSpan? responseTimeout = null,
-        TimeSpan? transportTimeout = null)
+        TimeSpan? transportTimeout = null,
+        TimeSpan? startupTimeout = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _cancellationTimeout = cancellationTimeout ?? TimeSpan.FromSeconds(10);
         _responseTimeoutDuration = responseTimeout ?? TimeSpan.FromMinutes(2);
         _transportTimeout = transportTimeout ?? TimeSpan.FromSeconds(10);
+        _startupTimeout = startupTimeout ?? _transportTimeout;
         if (_cancellationTimeout <= TimeSpan.Zero ||
             _responseTimeoutDuration <= TimeSpan.Zero ||
-            _transportTimeout <= TimeSpan.Zero)
+            _transportTimeout <= TimeSpan.Zero ||
+            _startupTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(cancellationTimeout));
         }
@@ -545,7 +549,8 @@ public sealed class EngineWorkerClient : IAsyncDisposable
             var capability = await AwaitTransportAsync(
                 startupTask,
                 startup.Token,
-                "worker startup");
+                "worker startup",
+                _startupTimeout);
             cancellationToken.ThrowIfCancellationRequested();
             if (!capability.DedicatedWorker ||
                 capability.Generation != generation ||
@@ -1431,9 +1436,10 @@ public sealed class EngineWorkerClient : IAsyncDisposable
     private async Task<T> AwaitTransportAsync<T>(
         Task<T> task,
         CancellationToken cancellationToken,
-        string operationName)
+        string operationName,
+        TimeSpan? timeout = null)
     {
-        using var deadline = new CancellationTokenSource(_transportTimeout);
+        using var deadline = new CancellationTokenSource(timeout ?? _transportTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
