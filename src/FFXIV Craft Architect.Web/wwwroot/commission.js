@@ -1330,7 +1330,9 @@ function renderAccess() {
                 "strong",
                 null,
                 canMutate
-                    ? "This private workspace can update the commission."
+                    ? (linkBound
+                        ? "This private workspace can update the commission."
+                        : "You can update this commission.")
                     : "This participant access is retained for reference."));
         if (!canMutate) {
             accessNote.append(element(
