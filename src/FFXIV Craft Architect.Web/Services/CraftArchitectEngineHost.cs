@@ -59,8 +59,10 @@ public sealed class CraftArchitectEngineHost : IAsyncDisposable
             cancellationTimeout: TimeSpan.FromSeconds(2),
             responseTimeout: BrowserComputationTimeout + TimeSpan.FromSeconds(10),
             transportTimeout: TimeSpan.FromSeconds(10),
-            // The leader may replace a failing Worker a few times before it answers.
-            startupTimeout: TimeSpan.FromSeconds(60));
+            // Covers the leader's whole startup recovery budget in engine-worker-bootstrap.js
+            // (3 attempts x 45 s startup timeout + 1 s and 4 s backoffs = 140 s), so a slow
+            // retry or the exhaustion handoff finishes before this tab gives up on its own.
+            startupTimeout: TimeSpan.FromSeconds(150));
     }
 
     internal EngineWorkerResultTiming? WorkerResultTiming => _client.LastResultTiming;

@@ -6,6 +6,7 @@
 @using FFXIV_Craft_Architect.Web.Services.ProfileHosting
 @using System.Globalization
 @using System.Text.Json
+@implements IDisposable
 @inject AppState AppState
 @inject ISettingsService Settings
 @inject IndexedDbService IndexedDb
@@ -1224,8 +1225,14 @@
     private readonly Dictionary<string, string> _lastDataCenterByRegion =
         new(StringComparer.OrdinalIgnoreCase);
     
+    // Diagnostics read EngineHost health directly; re-render when it changes while open.
+    private void OnEngineHealthChanged() => _ = InvokeAsync(StateHasChanged);
+
+    public void Dispose() => EngineHost.EngineHealthChanged -= OnEngineHealthChanged;
+
     protected override async Task OnInitializedAsync()
     {
+        EngineHost.EngineHealthChanged += OnEngineHealthChanged;
         _activePanel = InitialSection;
         _startWorkspace = await Settings.GetAsync(
             FFXIV_Craft_Architect.Web.Services.TradeCompany.TradeWorkspaceAccessService.StartWorkspaceKey,
