@@ -186,10 +186,6 @@
   outline-offset: -2px;
 }
 
-.trade-crafters-page ::deep .workforce-spacer {
-  flex: 1;
-}
-
 .trade-crafters-page ::deep .workforce-table-wrap {
   overflow-x: auto;
   border: 1px solid #3b3b3b;
@@ -324,6 +320,51 @@
 
 .trade-crafters-page ::deep .workforce-muted {
   color: #aaa;
+}
+
+/* Roster crafters no account claims: history only. */
+.trade-crafters-page ::deep .workforce-table tbody tr.is-unlinked td {
+  color: #9a9a9a;
+}
+
+.trade-crafters-page ::deep .workforce-table tbody tr.is-unlinked .workforce-avatar {
+  opacity: 0.55;
+}
+
+.trade-crafters-page ::deep .workforce-summary-failure {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #e0b866;
+}
+
+.trade-crafters-page ::deep .workforce-approval {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+  gap: 4px 12px;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid #3c3c3c;
+}
+
+.trade-crafters-page ::deep .workforce-approval:last-child {
+  border-bottom: 0;
+}
+
+.trade-crafters-page ::deep .workforce-approval-character strong,
+.trade-crafters-page ::deep .workforce-approval-character span {
+  display: block;
+}
+
+.trade-crafters-page ::deep .workforce-approval-character span {
+  color: #aaa;
+  font-size: 12px;
+}
+
+.trade-crafters-page ::deep .workforce-approval-error {
+  grid-column: 1 / -1;
+  color: #e0b866;
+  font-size: 12px;
 }
 
 .trade-crafters-page ::deep .workforce-summary {

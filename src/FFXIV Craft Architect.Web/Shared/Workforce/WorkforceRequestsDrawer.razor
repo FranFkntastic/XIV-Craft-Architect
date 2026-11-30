@@ -14,42 +14,22 @@
                     <th scope="col">Requester</th>
                     <th scope="col">Note</th>
                     <th scope="col">Requested</th>
-                    <th scope="col">Connect history</th>
                     <th scope="col"><span class="workforce-visually-hidden">Decision</span></th>
                 </tr>
             </thead>
             <tbody>
                 @foreach (var row in Requests)
                 {
-                    var accountId = row.AccountProfileId!.Value;
                     <tr @key="row.Key">
                         <td><strong>@row.DisplayName</strong></td>
                         <td>@(row.Request?.RequestNote ?? "No note")</td>
                         <td>@((row.Request?.RequestedAtUtc ?? row.Member!.RequestedAtUtc).ToLocalTime().ToString("g"))</td>
-                        <td>
-                            @if (row.RecordIds.Count > 0)
-                            {
-                                <span>Connected: @string.Join(", ", row.RecordIds.Select(RecordName))</span>
-                            }
-                            else if (AvailableRecords.Count > 0)
-                            {
-                                <CompactSelectField Id="@($"workforce-request-record-{accountId:N}")"
-                                                    Label="Freelancer record"
-                                                    Value="@(SelectedRecord(accountId)?.ToString("D") ?? string.Empty)"
-                                                    ValueChanged="value => SelectRecord(accountId, value)"
-                                                    Options="AvailableRecordOptions" />
-                            }
-                            else
-                            {
-                                <span class="workforce-muted">No freelancer records</span>
-                            }
-                        </td>
                         <td class="workforce-row-actions">
                             <button type="button"
                                     class="workforce-button is-small is-primary"
                                     disabled="@_busy"
                                     @onclick="() => ApproveAsync(row)">
-                                @(SelectedRecord(accountId).HasValue ? "Approve + connect history" : "Approve")
+                                Approve
                             </button>
                             <button type="button"
                                     class="workforce-button is-small is-danger"
@@ -69,49 +49,18 @@
     [Parameter] public bool Open { get; set; }
     [Parameter, EditorRequired] public string CompanyId { get; set; } = string.Empty;
     [Parameter] public IReadOnlyList<CompanyWorkforceRow> Requests { get; set; } = [];
-    [Parameter] public IReadOnlyList<LegacyCrafterCandidate> AvailableRecords { get; set; } = [];
-    [Parameter] public IReadOnlyDictionary<Guid, string> RecordNames { get; set; } = new Dictionary<Guid, string>();
     [Parameter] public EventCallback OnClose { get; set; }
     [Parameter] public EventCallback OnChanged { get; set; }
 
-    private readonly Dictionary<Guid, Guid?> _selectedRecords = [];
     private bool _busy;
-
-    private IReadOnlyList<CompactSelectOption> AvailableRecordOptions =>
-        new[] { new CompactSelectOption(string.Empty, "Don't connect") }
-            .Concat(AvailableRecords.Select(record => new CompactSelectOption(
-                record.LegacyCrafterId.ToString("D"),
-                string.IsNullOrWhiteSpace(record.WorldName) ? record.DisplayName : $"{record.DisplayName} · {record.WorldName}")))
-            .ToArray();
-
-    private string RecordName(Guid recordId) => RecordNames.TryGetValue(recordId, out var name) ? name : "Freelancer record";
-
-    private Guid? SelectedRecord(Guid accountId) => _selectedRecords.GetValueOrDefault(accountId);
-
-    private void SelectRecord(Guid accountId, string value) =>
-        _selectedRecords[accountId] = Guid.TryParse(value, out var id) ? id : null;
 
     private Task CloseAsync() => OnClose.InvokeAsync();
 
     private async Task ApproveAsync(CompanyWorkforceRow row)
     {
-        // Both steps act on the company this approval started in, even if the page switches.
-        var companyId = CompanyId;
-        var accountId = row.AccountProfileId!.Value;
-        var recordId = SelectedRecord(accountId);
-        var approved = await RunAsync(async () =>
+        if (await RunAsync(() => HubClient.TransitionMembershipAsync(CompanyId, row.AccountProfileId!.Value, "approve")))
         {
-            if (recordId.HasValue)
-            {
-                await HubClient.ConnectLegacyCrafterAsync(companyId, recordId.Value, accountId);
-            }
-
-            await HubClient.TransitionMembershipAsync(companyId, accountId, "approve");
-        });
-        if (approved)
-        {
-            _selectedRecords.Remove(accountId);
-            Snackbar.Add(recordId.HasValue ? "Membership approved and freelancer record connected." : "Membership approved.", Severity.Success);
+            Snackbar.Add("Membership approved.", Severity.Success);
         }
     }
 
@@ -140,7 +89,7 @@
         finally
         {
             _busy = false;
-            // Reload even after a partial failure (e.g. history connected, approval refused).
+            // Reload even after a failure so the list reflects what the host now holds.
             await OnChanged.InvokeAsync();
         }
     }

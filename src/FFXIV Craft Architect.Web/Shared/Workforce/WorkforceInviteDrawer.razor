@@ -6,13 +6,11 @@
 <WorkforceDrawer Open="Open" OnClose="CloseAsync" Title="Invite to join" Eyebrow="Company access">
     <ChildContent>
         <section class="workforce-drawer-section">
-            @if (AvailableRecords.Count > 0)
+            @* Opened from a freelancer's row: the invitation names their record so the host can
+               reach them on Discord. There is no picker; a header invite is a plain link. *@
+            @if (_recordId is { } recordId)
             {
-                <CompactSelectField Id="workforce-invite-record"
-                                    Label="Connect freelancer record"
-                                    Value="@(_recordId?.ToString("D") ?? string.Empty)"
-                                    ValueChanged="SetRecord"
-                                    Options="AvailableRecordOptions" />
+                <CompactValueField Label="Crafter" Value="@RecordName(recordId)" />
             }
             <div class="workforce-field">
                 <label for="workforce-invite-expiry">Expires at end of</label>
@@ -128,12 +126,10 @@
     private IReadOnlyList<CompanyMembershipInvitation> ActiveInvitations =>
         Invitations.Where(invitation => invitation.State == "active").ToArray();
 
-    private IReadOnlyList<CompactSelectOption> AvailableRecordOptions =>
-        new[] { new CompactSelectOption(string.Empty, "New company member") }
-            .Concat(AvailableRecords.Select(record => new CompactSelectOption(
-                record.LegacyCrafterId.ToString("D"),
-                string.IsNullOrWhiteSpace(record.WorldName) ? record.DisplayName : $"{record.DisplayName} · {record.WorldName}")))
-            .ToArray();
+    private string RecordName(Guid recordId) =>
+        AvailableRecords.FirstOrDefault(record => record.LegacyCrafterId == recordId) is { } record
+            ? string.IsNullOrWhiteSpace(record.WorldName) ? record.DisplayName : $"{record.DisplayName} · {record.WorldName}"
+            : "Freelancer";
 
     // The host resolves the recipient itself; this only predicts it so the button says what will happen.
     private MembershipInvitationRecipient? SelectedRecipient =>
@@ -241,9 +237,6 @@
         _deliveryAttempted = false;
         _linkCopied = false;
     }
-
-    private void SetRecord(string value) =>
-        _recordId = Guid.TryParse(value, out var id) ? id : null;
 
     private void SetExpiry(ChangeEventArgs args)
     {

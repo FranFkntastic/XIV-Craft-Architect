@@ -52,10 +52,6 @@
                         }
                     </button>
                 }
-                @if (CanEditRecords)
-                {
-                    <button type="button" class="workforce-button is-primary" @onclick="OpenNewRecord">Add freelancer</button>
-                }
             </div>
         </header>
 
@@ -77,11 +73,6 @@
                     </button>
                 }
             </div>
-            <span class="workforce-spacer"></span>
-            @if (CanEditRecords)
-            {
-                <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OpenLodestone(null)">Import from Lodestone</button>
-            }
         </div>
 
         <div class="workforce-table-wrap">
@@ -103,7 +94,7 @@
                 <tbody>
                     @foreach (var row in VisibleRows)
                     {
-                        <tr @key="row.Key">
+                        <tr @key="row.Key" class="@(row.IsUnlinked ? "is-unlinked" : null)">
                             <td>
                                 <div class="workforce-person">
                                     @if (!string.IsNullOrWhiteSpace(row.AvatarUrl))
@@ -124,7 +115,16 @@
                                 </div>
                             </td>
                             <td><WorkforceRelationshipPill Row="row" /></td>
-                            <td><WorkforceAccessStatus Access="row.Access" /></td>
+                            <td>
+                                @if (row.IsUnlinked)
+                                {
+                                    <span class="workforce-muted">—</span>
+                                }
+                                else
+                                {
+                                    <WorkforceAccessStatus Access="row.Access" />
+                                }
+                            </td>
                             <td>
                                 @if (FormatHistory(row) is { } history)
                                 {
@@ -138,7 +138,7 @@
                             <td>
                                 @if (row.ActiveOrders.Count == 0)
                                 {
-                                    <span class="workforce-muted">None</span>
+                                    <span class="workforce-muted">@(row.IsUnlinked ? "—" : "None")</span>
                                 }
                                 else
                                 {
@@ -164,7 +164,7 @@
         <div class="workforce-summary">
             @{
                 var authenticatedMembers = _rows.Count(row => row.AccountProfileId.HasValue && row.Access == CompanyWorkforceAccess.Active);
-                var externalFreelancers = _rows.Count(row => !row.IsMemberSide);
+                var externalFreelancers = _rows.Count(row => row.IsFreelancer);
             }
             <span><strong>@authenticatedMembers</strong> @(authenticatedMembers == 1 ? "authenticated member" : "authenticated members")</span>
             <span><strong>@externalFreelancers</strong> @(externalFreelancers == 1 ? "external freelancer" : "external freelancers")</span>
@@ -172,41 +172,47 @@
             {
                 <span><strong>@RequestedRows.Count</strong> @(RequestedRows.Count == 1 ? "pending request" : "pending requests")</span>
             }
+            @if (ApprovalsUnavailable)
+            {
+                <span class="workforce-summary-failure">
+                    <span>Character approvals unavailable</span>
+                    <button type="button" class="workforce-button is-small is-quiet" @onclick="RefreshHostedAsync">Retry</button>
+                </span>
+            }
         </div>
 
-        <WorkforceDrawer Open="@(_drawer == WorkforceDrawerKind.Record && (_selectedCrafter != null || CanEditRecords))"
+        var recordRow = SelectedRecordRow;
+        var isFreelancerPerson = recordRow is { AccountProfileId: not null, IsMemberSide: false };
+        <WorkforceDrawer Open="@(_drawer == WorkforceDrawerKind.Record && (_selectedCrafter != null || recordRow != null))"
                          OnClose="CloseDrawer"
-                         Title="@(_selectedCrafter?.DisplayName ?? "Add freelancer")"
-                         Eyebrow="@(_selectedCrafter == null ? "Company workforce" : RecordEyebrow(_selectedCrafter.Id))"
-                         Wide="@(_selectedCrafter != null)">
+                         Title="@(isFreelancerPerson ? recordRow!.DisplayName : _selectedCrafter?.DisplayName ?? recordRow?.DisplayName ?? string.Empty)"
+                         Eyebrow="@RecordEyebrow(recordRow)"
+                         Wide="true">
             <ChildContent>
-                @if (_selectedCrafter == null)
+                @if (isFreelancerPerson && _isAdmin && _hostedCompanyId != null)
                 {
-                    <div class="workforce-form-grid">
-                        <MudTextField @bind-Value="_newCrafterName"
-                                      id="new-crafter-name"
-                                      Label="Display name"
-                                      Variant="Variant.Outlined"
-                                      Margin="Margin.Dense"
-                                      Immediate="true" />
-                        <CompactSelectField Id="new-crafter-region"
-                                            Label="Region"
-                                            Value="@_newCrafterRegion"
-                                            ValueChanged="SetNewCrafterRegion"
-                                            Options="RegionOptions" />
-                        <CompactSelectField Id="new-crafter-data-center"
-                                            Label="Data center"
-                                            Value="@_newCrafterDataCenter"
-                                            ValueChanged="SetNewCrafterDataCenter"
-                                            Options="GetDataCenterOptions(_newCrafterRegion)" />
-                        <CompactSelectField Id="new-crafter-world"
-                                            Label="World"
-                                            Value="@_newCrafterWorld"
-                                            ValueChanged="SetNewCrafterWorld"
-                                            Options="GetWorldOptions(_newCrafterDataCenter)" />
+                    <WorkforceApprovalList @key="@($"approvals:{_hostedCompanyId}")"
+                                           CompanyId="@_hostedCompanyId"
+                                           Approvals="recordRow!.Approvals"
+                                           Unavailable="ApprovalsUnavailable"
+                                           LocationFor="ApprovalLocation"
+                                           OnChanged="RefreshHostedAsync" />
+                }
+                @if (isFreelancerPerson && PersonRecords(recordRow!) is { Count: > 1 } personRecords)
+                {
+                    <div class="workforce-segmented" role="group" aria-label="Character profile">
+                        @foreach (var record in personRecords)
+                        {
+                            <button type="button"
+                                    class="@(_selectedCrafter?.Id == record.Id ? "is-active" : null)"
+                                    aria-pressed="@(_selectedCrafter?.Id == record.Id ? "true" : "false")"
+                                    @onclick="() => SelectCrafter(record)">
+                                @PersonRecordLabel(recordRow!, record)
+                            </button>
+                        }
                     </div>
                 }
-                else
+                @if (_selectedCrafter != null)
                 {
                     <section class="workforce-drawer-section">
                         <div class="workforce-form-grid">
@@ -333,24 +339,14 @@
                         </div>
                     </section>
 
-                    <section class="workforce-drawer-section">
-                        <h3>Current assignments</h3>
-                        <WorkforceOrderList Orders="GetAssignmentsForSelectedCrafter()" OnOpenOrder="OpenOrderAssignment" />
-                    </section>
                 }
+                <section class="workforce-drawer-section">
+                    <h3>Current assignments</h3>
+                    <WorkforceOrderList Orders="GetRecordDrawerAssignments(recordRow)" OnOpenOrder="OpenOrderAssignment" />
+                </section>
             </ChildContent>
             <Actions>
-                @if (_selectedCrafter == null && CanEditRecords)
-                {
-                    <button type="button"
-                            class="workforce-button is-primary"
-                            aria-label="Create freelancer"
-                            disabled="@string.IsNullOrWhiteSpace(_newCrafterName)"
-                            @onclick="CreateCrafterAsync">
-                        Create freelancer
-                    </button>
-                }
-                else if (_selectedCrafter != null && CanEditRecords)
+                @if (_selectedCrafter != null && CanEditRecords)
                 {
                     <button type="button" class="workforce-button is-quiet" @onclick="() => OpenLodestone(_selectedCrafter.Id)">Update from Lodestone</button>
                     <button type="button"
@@ -363,9 +359,9 @@
             </Actions>
         </WorkforceDrawer>
 
-        <WorkforceDrawer Open="@(_drawer == WorkforceDrawerKind.Lodestone && CanEditRecords)"
+        <WorkforceDrawer Open="@(_drawer == WorkforceDrawerKind.Lodestone && CanEditRecords && _lodestoneTarget != null)"
                          OnClose="CloseLodestone"
-                         Title="@(_lodestoneTarget == null ? "Import from Lodestone" : $"Update {_lodestoneTarget.DisplayName}")"
+                         Title="@($"Update {_lodestoneTarget?.DisplayName}")"
                          Eyebrow="Lodestone"
                          Wide="true">
             <div class="trade-crafters-lodestone-search-row">
@@ -438,24 +434,12 @@
                         <span>@FormatLodestonePreviewIdentity(_lodestonePreview)</span>
                     }
                     <div class="trade-crafters-lodestone-actions">
-                        @if (_lodestoneTarget == null)
-                        {
-                            <button type="button"
-                                    class="workforce-button is-primary"
-                                    disabled="@_lodestoneIsBusy"
-                                    @onclick="CreateCrafterFromLodestoneAsync">
-                                Add as freelancer
-                            </button>
-                        }
-                        else
-                        {
-                            <button type="button"
-                                    class="workforce-button is-primary"
-                                    disabled="@_lodestoneIsBusy"
-                                    @onclick="UpdateSelectedCrafterFromLodestoneAsync">
-                                Update @_lodestoneTarget.DisplayName
-                            </button>
-                        }
+                        <button type="button"
+                                class="workforce-button is-primary"
+                                disabled="@(_lodestoneIsBusy || _lodestoneTarget == null)"
+                                @onclick="UpdateSelectedCrafterFromLodestoneAsync">
+                            Update @_lodestoneTarget?.DisplayName
+                        </button>
                     </div>
                 </div>
             }
@@ -469,8 +453,10 @@
                                    CompanyId="@_hostedCompanyId"
                                    ViewerRole="@(_hub?.Standing.Role ?? string.Empty)"
                                    Row="@(_drawer == WorkforceDrawerKind.Member ? _rows.FirstOrDefault(row => row.Key == _memberRowKey) : null)"
-                                   AvailableRecords="AvailableRecords"
                                    RecordNames="RecordNames"
+                                   ApprovalsKnown="@(!ApprovalsUnavailable)"
+                                   LocationFor="ApprovalLocation"
+                                   OpenableRecordIds="RosterRecordIds"
                                    OnClose="CloseDrawer"
                                    OnChanged="RefreshHostedAsync"
                                    OnOpenRecord="OpenRecord"
@@ -479,8 +465,6 @@
                                      Open="@(_drawer == WorkforceDrawerKind.Requests)"
                                      CompanyId="@_hostedCompanyId"
                                      Requests="RequestedRows"
-                                     AvailableRecords="AvailableRecords"
-                                     RecordNames="RecordNames"
                                      OnClose="CloseDrawer"
                                      OnChanged="RefreshHostedAsync" />
             <WorkforceInviteDrawer @key="@($"invite:{_hostedCompanyId}")"
@@ -520,10 +504,8 @@
     private List<TradeOrder> _orders = [];
     private TradeCrafterProfile? _selectedCrafter;
     private bool _hasLoaded;
-    private string _newCrafterName = string.Empty;
-    private string _newCrafterRegion = string.Empty;
-    private string _newCrafterDataCenter = string.Empty;
-    private string _newCrafterWorld = string.Empty;
+    // The row whose drawer is open; the selected crafter is one of its character profiles.
+    private string? _recordRowKey;
     private string _detailName = string.Empty;
     private string? _detailAlias;
     private string? _detailContact;
@@ -558,21 +540,11 @@
     // hub did not load get a read-only view.
     private bool CanEditRecords => _companyProfile != null && (!_isHostedCompany || _isAdmin);
 
-    private IReadOnlyList<CompanyCrafterBinding> CrafterBindings =>
-        _hosted?.Migration?.Bindings.Select(binding => new CompanyCrafterBinding(binding.LegacyCrafterId, binding.AccountProfileId)).ToArray()
-        ?? _hosted?.Bindings
-        ?? [];
-
     // Invitations not tied to a record are not people yet; they live in the Invite drawer.
     private int OpenInvitationCount => (_hosted?.Invitations ?? []).Count(invitation => invitation.State == "active");
 
     private IReadOnlyList<CompanyWorkforceRow> RequestedRows => _rows
         .Where(row => row.Relationship == CompanyWorkforceRelationship.Requested && row.Member != null)
-        .ToArray();
-
-    private IReadOnlyList<LegacyCrafterCandidate> AvailableRecords => (_hosted?.Migration?.LegacyCrafters ?? [])
-        .Where(candidate => CrafterBindings.All(binding => binding.LegacyCrafterId != candidate.LegacyCrafterId))
-        .OrderBy(candidate => candidate.DisplayName, StringComparer.OrdinalIgnoreCase)
         .ToArray();
 
     // Contractor records can be invited even when a non-member account is already bound to
@@ -601,6 +573,42 @@
         }
     }
 
+    // Approvals are an administrator read; a failed read keeps the rows it can and says so.
+    private bool ApprovalsUnavailable => _isAdmin && _hosted != null && _hosted.Approvals == null;
+
+    private IReadOnlySet<Guid> RosterRecordIds => _crafters.Select(crafter => crafter.Id).ToHashSet();
+
+    // After a revoke regroups the rows the drawer follows its crafter to whichever row now holds it.
+    private CompanyWorkforceRow? SelectedRecordRow =>
+        _rows.FirstOrDefault(row => row.Key == _recordRowKey && (_selectedCrafter == null || row.RecordIds.Contains(_selectedCrafter.Id)))
+        ?? (_selectedCrafter == null ? null : _rows.FirstOrDefault(row => row.RecordIds.Contains(_selectedCrafter.Id)));
+
+    private IReadOnlyList<TradeCrafterProfile> PersonRecords(CompanyWorkforceRow row) => row.RecordIds
+        .Select(id => _crafters.FirstOrDefault(crafter => crafter.Id == id))
+        .OfType<TradeCrafterProfile>()
+        .ToArray();
+
+    private static string PersonRecordLabel(CompanyWorkforceRow row, TradeCrafterProfile record) =>
+        row.Approvals.FirstOrDefault(approval => approval.CrafterId == record.Id)?.CharacterName is { Length: > 0 } name
+            ? name
+            : record.DisplayName;
+
+    private string? ApprovalLocation(CompanyCharacterApprovalView approval)
+    {
+        var record = _crafters.FirstOrDefault(crafter => crafter.Id == approval.CrafterId);
+        var world = NormalizeOptionalText(approval.HomeWorld) ?? NormalizeOptionalText(record?.WorldName);
+        if (world == null)
+        {
+            return null;
+        }
+
+        var dataCenter = ResolveDataCenterForWorld(world)
+                         ?? (string.Equals(record?.WorldName, world, StringComparison.OrdinalIgnoreCase)
+                             ? NormalizeOptionalText(record?.DataCenter)
+                             : null);
+        return dataCenter == null ? world : $"{world} · {dataCenter}";
+    }
+
     private IReadOnlyList<CompanyWorkforceRow> VisibleRows => _rows
         .Where(row => row.Matches(_filter) && MatchesSearch(row))
         .ToArray();
@@ -615,10 +623,10 @@
         {
             <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OpenMember(row)">Manage</button>
         }
-        else if (row.RecordIds.Count > 0)
+        else if (row.RecordIds.Count > 0 || row.Approvals.Count > 0)
         {
-            var recordId = row.RecordIds[0];
-            if (_isAdmin && row.Relationship == CompanyWorkforceRelationship.Contractor && InvitableRecords.Any(candidate => candidate.LegacyCrafterId == recordId))
+            var recordId = row.RecordIds.FirstOrDefault();
+            if (_isAdmin && row.Relationship == CompanyWorkforceRelationship.Contractor && row.RecordIds.Count > 0 && InvitableRecords.Any(candidate => candidate.LegacyCrafterId == recordId))
             {
                 <button type="button" class="workforce-button is-small is-blue" @onclick="() => OpenInvite(recordId)">Invite to join</button>
             }
@@ -626,7 +634,7 @@
             {
                 <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OpenInvite(null)">Invitation</button>
             }
-            <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OpenRecord(recordId)">Open</button>
+            <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OpenRow(row)">Open</button>
         }
     };
 
@@ -638,7 +646,12 @@
             return true;
         }
 
-        var haystack = new List<string?> { row.DisplayName, row.Secondary };
+        var haystack = new List<string?> { row.DisplayName, row.Secondary, row.AccountDisplayName };
+        foreach (var approval in row.Approvals)
+        {
+            haystack.AddRange([approval.CharacterName, approval.HomeWorld, approval.AccountDisplayName]);
+        }
+
         foreach (var recordId in row.RecordIds)
         {
             var record = _crafters.FirstOrDefault(crafter => crafter.Id == recordId);
@@ -674,11 +687,16 @@
     private static string Initial(string name) =>
         string.IsNullOrWhiteSpace(name) ? "?" : name.Trim()[0].ToString().ToUpperInvariant();
 
-    private string RecordEyebrow(Guid recordId)
+    private static string RecordEyebrow(CompanyWorkforceRow? row) => row switch
     {
-        var row = _rows.FirstOrDefault(candidate => candidate.RecordIds.Contains(recordId));
-        return row?.Member != null ? $"Character profile · {row.DisplayName}" : "Freelancer";
-    }
+        null => "Freelancer",
+        { IsMemberSide: true } => $"Character profile · {row.AccountDisplayName ?? row.DisplayName}",
+        { AccountProfileId: not null } => string.IsNullOrWhiteSpace(row.AccountDisplayName)
+            ? "Freelancer"
+            : $"Freelancer · {row.AccountDisplayName}",
+        { IsUnlinked: true } => "No account",
+        _ => "Freelancer"
+    };
 
     private void OpenDrawer(WorkforceDrawerKind drawer) => _drawer = drawer;
 
@@ -686,6 +704,7 @@
     {
         _drawer = WorkforceDrawerKind.None;
         _memberRowKey = null;
+        _recordRowKey = null;
     }
 
     private void OpenMember(CompanyWorkforceRow row)
@@ -700,17 +719,27 @@
         _drawer = WorkforceDrawerKind.Invite;
     }
 
-    private void OpenNewRecord()
+    // A person row opens on its main character's profile; a person whose profiles have not
+    // synced to this workspace yet still opens on their approvals and current work.
+    private void OpenRow(CompanyWorkforceRow row)
     {
-        if (!CanEditRecords)
+        var crafter = row.RecordIds
+            .Select(id => _crafters.FirstOrDefault(candidate => candidate.Id == id))
+            .FirstOrDefault(candidate => candidate != null);
+        if (crafter == null && row.Approvals.Count == 0)
         {
+            Snackbar.Add("That freelancer record is not available in this workspace yet.", Severity.Warning);
             return;
         }
 
         _selectedCrafter = null;
         _jobLevels = [];
-        _newCrafterName = string.Empty;
-        EnsureNewCrafterLocationDefaults();
+        if (crafter != null)
+        {
+            SelectCrafter(crafter);
+        }
+
+        _recordRowKey = row.Key;
         _drawer = WorkforceDrawerKind.Record;
     }
 
@@ -724,21 +753,22 @@
         }
 
         SelectCrafter(crafter);
+        _recordRowKey = null;
         _drawer = WorkforceDrawerKind.Record;
     }
 
-    private void OpenLodestone(Guid? targetRecordId)
+    private void OpenLodestone(Guid targetRecordId)
     {
-        if (!CanEditRecords)
+        _lodestoneTarget = CanEditRecords ? _crafters.FirstOrDefault(crafter => crafter.Id == targetRecordId) : null;
+        if (_lodestoneTarget == null)
         {
             return;
         }
 
-        _lodestoneTarget = targetRecordId is { } id ? _crafters.FirstOrDefault(crafter => crafter.Id == id) : null;
         _lodestoneError = null;
         _lodestonePreview = null;
         _lodestoneCandidates = [];
-        if (_lodestoneTarget != null && string.IsNullOrWhiteSpace(_lodestoneSearchName))
+        if (string.IsNullOrWhiteSpace(_lodestoneSearchName))
         {
             _lodestoneSearchName = _lodestoneTarget.DisplayName;
         }
@@ -748,7 +778,7 @@
 
     private void CloseLodestone()
     {
-        // Updating an existing record returns to that record; a fresh import returns to the table.
+        // Updating a record returns to that record's drawer.
         _drawer = _lodestoneTarget != null && _selectedCrafter?.Id == _lodestoneTarget.Id
             ? WorkforceDrawerKind.Record
             : WorkforceDrawerKind.None;
@@ -851,7 +881,6 @@
             _selectedCrafter = _crafters.FirstOrDefault(crafter => crafter.Id == selectedCrafterId);
             _orders = orders;
             RebuildRows();
-            EnsureNewCrafterLocationDefaults();
             _hasLoaded = true;
         }
         catch (Exception ex)
@@ -880,6 +909,7 @@
     {
         _drawer = WorkforceDrawerKind.None;
         _memberRowKey = null;
+        _recordRowKey = null;
         _invitePreselect = null;
         _lodestoneTarget = null;
         _lodestonePreview = null;
@@ -887,7 +917,6 @@
         _lodestoneError = null;
         _selectedCrafter = null;
         _jobLevels = [];
-        _newCrafterName = string.Empty;
     }
 
     private async Task RefreshHostedAsync()
@@ -984,7 +1013,8 @@
         var requestsTask = TryLoadAsync(companyId, "membership requests", () => CompanyHubs.LoadPendingMembershipsAsync(companyId));
         var invitationsTask = TryLoadAsync(companyId, "invitations", () => CompanyHubs.LoadMembershipInvitationsAsync(companyId));
         var migrationTask = TryLoadAsync(companyId, "account bindings", () => CompanyHubs.LoadLegacyCrafterMigrationAsync(companyId));
-        await Task.WhenAll(membersTask, requestsTask, invitationsTask, migrationTask);
+        var approvalsTask = TryLoadAsync(companyId, "character approvals", () => CompanyHubs.LoadCharacterApprovalsAsync(companyId));
+        await Task.WhenAll(membersTask, requestsTask, invitationsTask, migrationTask, approvalsTask);
         return new HostedLoad(
             companyId,
             hub,
@@ -995,7 +1025,8 @@
                 hub.Roster ?? [],
                 await requestsTask,
                 await invitationsTask,
-                await migrationTask));
+                await migrationTask,
+                Approvals: await approvalsTask));
     }
 
     // A company is hosted when the host answered for it, when it is the hub transient copy, or
@@ -1069,54 +1100,6 @@
         return true;
     }
 
-    private async Task CreateCrafterAsync()
-    {
-        if (!CanEditRecords)
-        {
-            return;
-        }
-
-        if (_companyProfile == null)
-        {
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(_newCrafterName))
-        {
-            Snackbar.Add("Freelancer display name is required.", Severity.Warning);
-            return;
-        }
-
-        var now = DateTime.UtcNow;
-        var crafter = new TradeCrafterProfile
-        {
-            Id = Guid.NewGuid(),
-            CompanyProfileId = _companyProfile.Id,
-            DisplayName = _newCrafterName.Trim(),
-            DataCenter = NormalizeOptionalText(_newCrafterDataCenter),
-            WorldName = NormalizeOptionalText(_newCrafterWorld),
-            CreatedAtUtc = now,
-            UpdatedAtUtc = now
-        };
-
-        var saved = await SaveCrafterAsync(crafter);
-        if (!saved)
-        {
-            Snackbar.Add("Failed to save freelancer.", Severity.Error);
-            return;
-        }
-
-        _newCrafterName = string.Empty;
-        await ReloadAsync();
-        if (!string.IsNullOrWhiteSpace(_loadError) ||
-            !SelectCrafterAfterReload(crafter.Id, "Freelancer was saved, but it could not be loaded."))
-        {
-            return;
-        }
-
-        Snackbar.Add("Freelancer added", Severity.Success);
-    }
-
     private async Task SearchLodestoneAsync()
     {
         _lodestoneIsBusy = true;
@@ -1178,38 +1161,6 @@
         {
             _lodestoneIsBusy = false;
         }
-    }
-
-    private async Task CreateCrafterFromLodestoneAsync()
-    {
-        if (!CanEditRecords)
-        {
-            return;
-        }
-
-        if (_companyProfile == null || _lodestonePreview == null)
-        {
-            return;
-        }
-
-        var crafter = LodestoneImportMapper.CreateProfile(_companyProfile.Id, _lodestonePreview);
-        var saved = await SaveCrafterAsync(crafter);
-        if (!saved)
-        {
-            Snackbar.Add("Failed to save Lodestone freelancer.", Severity.Error);
-            return;
-        }
-
-        await ReloadAsync();
-        if (_loadError != null ||
-            !SelectCrafterAfterReload(crafter.Id, "Freelancer imported, but it could not be loaded."))
-        {
-            return;
-        }
-
-        _lodestoneTarget = null;
-        _drawer = WorkforceDrawerKind.Record;
-        Snackbar.Add("Freelancer imported from Lodestone", Severity.Success);
     }
 
     private async Task UpdateSelectedCrafterFromLodestoneAsync()
@@ -1336,21 +1287,6 @@
         return _jobLevels.TryGetValue(job, out var level) ? level : 0;
     }
 
-    private void SetNewCrafterRegion(string region)
-    {
-        _newCrafterRegion = string.IsNullOrWhiteSpace(region) ? GetDefaultRegion() : region;
-        var dataCenters = GetDataCentersForRegion(_newCrafterRegion);
-        if (!dataCenters.Contains(_newCrafterDataCenter, StringComparer.OrdinalIgnoreCase))
-        {
-            _newCrafterDataCenter = dataCenters.FirstOrDefault() ?? GetDefaultDataCenter();
-        }
-
-        if (!IsWorldInDataCenter(_newCrafterWorld, _newCrafterDataCenter))
-        {
-            _newCrafterWorld = string.Empty;
-        }
-    }
-
     private void SetLodestoneSearchScope(string value)
     {
         if (!Enum.TryParse<LodestoneSearchScope>(value, out var scope))
@@ -1368,21 +1304,6 @@
     private void SetLodestoneSearchWorld(string value)
     {
         _lodestoneSearchWorld = value ?? string.Empty;
-    }
-
-    private void SetNewCrafterDataCenter(string dataCenter)
-    {
-        _newCrafterDataCenter = string.IsNullOrWhiteSpace(dataCenter) ? GetDefaultDataCenter() : dataCenter;
-        _newCrafterRegion = MarketFetchScopeResolver.ResolveRegionForDataCenter(_newCrafterDataCenter, GetDefaultRegion());
-        if (!IsWorldInDataCenter(_newCrafterWorld, _newCrafterDataCenter))
-        {
-            _newCrafterWorld = string.Empty;
-        }
-    }
-
-    private void SetNewCrafterWorld(string world)
-    {
-        _newCrafterWorld = world ?? string.Empty;
     }
 
     private void SetDetailRegion(string region)
@@ -1420,21 +1341,19 @@
         _jobLevels[job] = Math.Clamp(level, 0, 100);
     }
 
-    private IReadOnlyList<TradeOrder> GetAssignmentsForSelectedCrafter()
+    // A freelancer person or a lone record shows the row's work, so the drawer matches the row;
+    // a member's character profile shows only what is assigned to that profile.
+    private IReadOnlyList<TradeOrder> GetRecordDrawerAssignments(CompanyWorkforceRow? row)
     {
-        if (_selectedCrafter == null)
+        if (row != null && (!row.IsMemberSide || _selectedCrafter == null))
         {
-            return [];
+            return row.ActiveOrders;
         }
 
-        return GetAssignmentsForCrafter(_selectedCrafter.Id);
+        return _selectedCrafter == null
+            ? []
+            : CompanyWorkforceProjection.ActiveOrdersFor(_orders, new HashSet<Guid> { _selectedCrafter.Id });
     }
-
-    // Same attribution as the workforce row, so the drawer list matches the row's count.
-    private IReadOnlyList<TradeOrder> GetAssignmentsForCrafter(Guid crafterId) =>
-        CompanyWorkforceProjection.ActiveOrdersFor(
-            _orders,
-            CompanyWorkforceProjection.AssignmentIdsForRecord(crafterId, CrafterBindings));
 
     private void OpenOrderAssignment(Guid orderId)
     {
@@ -1561,17 +1480,6 @@
             TradeCraftingJob.Culinarian => "Culinarian",
             _ => job.ToString()
         };
-    }
-
-    private void EnsureNewCrafterLocationDefaults()
-    {
-        _newCrafterRegion = string.IsNullOrWhiteSpace(_newCrafterRegion) ? GetDefaultRegion() : _newCrafterRegion;
-        _newCrafterDataCenter = string.IsNullOrWhiteSpace(_newCrafterDataCenter) ? GetDefaultDataCenter() : _newCrafterDataCenter;
-        _newCrafterRegion = MarketFetchScopeResolver.ResolveRegionForDataCenter(_newCrafterDataCenter, _newCrafterRegion);
-        if (!IsWorldInDataCenter(_newCrafterWorld, _newCrafterDataCenter))
-        {
-            _newCrafterWorld = string.Empty;
-        }
     }
 
     private string GetDefaultRegion()

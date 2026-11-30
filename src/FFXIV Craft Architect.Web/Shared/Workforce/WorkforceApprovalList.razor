@@ -1,0 +1,141 @@
+@using FFXIV_Craft_Architect.Web.Services.TradeCompany
+@inject CompanyHubClient HubClient
+@inject ISnackbar Snackbar
+
+<section class="workforce-drawer-section">
+    <h3>Approved characters</h3>
+    @if (Unavailable)
+    {
+        <span class="workforce-muted">Approvals unavailable</span>
+    }
+    else if (Approvals.Count == 0)
+    {
+        <span class="workforce-muted">None</span>
+    }
+    else
+    {
+        @foreach (var approval in Approvals)
+        {
+            var location = LocationFor?.Invoke(approval);
+            var lodestoneUrl = LodestoneUrl(approval);
+            <div class="workforce-approval" @key="approval.ApprovalId">
+                <div class="workforce-approval-character">
+                    <strong>@(approval.CharacterName ?? "Unnamed character")</strong>
+                    <span>
+                        @if (!string.IsNullOrWhiteSpace(location))
+                        {
+                            <text>@location · </text>
+                        }
+                        <a href="@lodestoneUrl" target="_blank" rel="noopener">Lodestone ↗</a>
+                    </span>
+                </div>
+                <span class="workforce-muted">@ApprovedLabel(approval)</span>
+                <span class="workforce-row-actions">
+                    @if (_confirming == approval.ApprovalId)
+                    {
+                        <button type="button" class="workforce-button is-small is-quiet" disabled="@(_busy == approval.ApprovalId)" @onclick="() => _confirming = null">Cancel</button>
+                        <button type="button" class="workforce-button is-small" disabled="@(_busy == approval.ApprovalId)" @onclick="() => RevokeAsync(approval)">
+                            @(_busy == approval.ApprovalId ? "Revoking…" : "Revoke approval")
+                        </button>
+                    }
+                    else
+                    {
+                        @if (OnOpenRecord.HasDelegate && OpenableRecordIds?.Contains(approval.CrafterId) == true)
+                        {
+                            <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OnOpenRecord.InvokeAsync(approval.CrafterId)">Open</button>
+                        }
+                        <button type="button" class="workforce-button is-small" disabled="@_busy.HasValue" @onclick="() => BeginRevoke(approval.ApprovalId)">Revoke</button>
+                    }
+                </span>
+                @if (_errors.TryGetValue(approval.ApprovalId, out var error))
+                {
+                    <span class="workforce-approval-error" role="alert">@error</span>
+                }
+            </div>
+        }
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public string CompanyId { get; set; } = string.Empty;
+    [Parameter] public IReadOnlyList<CompanyCharacterApprovalView> Approvals { get; set; } = [];
+    // True when the approvals could not be loaded; never rendered as "None".
+    [Parameter] public bool Unavailable { get; set; }
+    // "World · Data center" for the approval; the data center only when known.
+    [Parameter] public Func<CompanyCharacterApprovalView, string?>? LocationFor { get; set; }
+    [Parameter] public IReadOnlySet<Guid>? OpenableRecordIds { get; set; }
+    [Parameter] public EventCallback<Guid> OnOpenRecord { get; set; }
+    [Parameter] public EventCallback OnChanged { get; set; }
+
+    private const string LodestoneCharacterBaseUrl = "https://na.finalfantasyxiv.com/lodestone/character/";
+
+    private string? _companyId;
+    private Guid? _confirming;
+    private Guid? _busy;
+    private readonly Dictionary<Guid, string> _errors = [];
+
+    protected override void OnParametersSet()
+    {
+        // Nothing pending or failed in one company may carry into another.
+        if (!string.Equals(_companyId, CompanyId, StringComparison.Ordinal))
+        {
+            _companyId = CompanyId;
+            _confirming = null;
+            _errors.Clear();
+        }
+    }
+
+    private static string LodestoneUrl(CompanyCharacterApprovalView approval) =>
+        $"{LodestoneCharacterBaseUrl}{Uri.EscapeDataString(approval.LodestoneCharacterId.Trim())}/";
+
+    private static string ApprovedLabel(CompanyCharacterApprovalView approval)
+    {
+        var approvedAt = approval.ApprovedAtUtc.ToLocalTime();
+        var date = approvedAt.Year == DateTimeOffset.Now.Year
+            ? approvedAt.ToString("MMM d")
+            : approvedAt.ToString("MMM d, yyyy");
+        return string.IsNullOrWhiteSpace(approval.ApprovedByDisplayName)
+            ? $"Approved {date}"
+            : $"Approved {date} by {approval.ApprovedByDisplayName}";
+    }
+
+    private void BeginRevoke(Guid approvalId)
+    {
+        _confirming = approvalId;
+        _errors.Remove(approvalId);
+    }
+
+    private async Task RevokeAsync(CompanyCharacterApprovalView approval)
+    {
+        var companyId = CompanyId;
+        _busy = approval.ApprovalId;
+        _errors.Remove(approval.ApprovalId);
+        try
+        {
+            var outcome = await HubClient.RevokeCharacterApprovalAsync(companyId, approval.ApprovalId);
+            _confirming = null;
+            if (outcome == CharacterApprovalRevokeOutcome.Revoked)
+            {
+                Snackbar.Add($"Approval for {approval.CharacterName ?? "the character"} revoked.", Severity.Success);
+            }
+
+            // Already revoked or gone: the list was stale, so just refresh it.
+            await OnChanged.InvokeAsync();
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+        {
+            Console.Error.WriteLine(
+                $"[Workforce] Character approval revoke failed for company {companyId}, approval {approval.ApprovalId:D}: {ex.GetType().Name}: {ex.Message}");
+            if (string.Equals(companyId, CompanyId, StringComparison.Ordinal))
+            {
+                _errors[approval.ApprovalId] = ex is CompanyHubRequestException
+                    ? $"Not revoked: {ex.Message}"
+                    : "Not revoked: the company host could not be reached.";
+            }
+        }
+        finally
+        {
+            _busy = null;
+        }
+    }
+}

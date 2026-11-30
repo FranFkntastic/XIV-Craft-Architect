@@ -9,7 +9,9 @@ public enum CompanyWorkforceRelationship
     Crafter,
     Requested,
     Invited,
-    Contractor
+    Contractor,
+    // A roster crafter that no account claims: no approval and no member points at it.
+    NoAccount
 }
 
 public enum CompanyWorkforceAccess
@@ -28,7 +30,8 @@ public enum CompanyWorkforceFilter
 
 /// <summary>
 /// Hosted membership facts available to the viewer. Administrative collections stay null
-/// for viewers who may not load them (crafter-role members, local-only companies).
+/// for viewers who may not load them (crafter-role members, local-only companies) or when
+/// the load failed; a null <see cref="Approvals"/> means "unknown", never "none".
 /// </summary>
 public sealed record CompanyWorkforceHostedFacts(
     IReadOnlyList<CompanyMember>? Members = null,
@@ -36,7 +39,8 @@ public sealed record CompanyWorkforceHostedFacts(
     IReadOnlyList<CompanyMembership>? Requests = null,
     IReadOnlyList<CompanyMembershipInvitation>? Invitations = null,
     LegacyCrafterMigration? Migration = null,
-    IReadOnlyList<CompanyCrafterBinding>? Bindings = null);
+    IReadOnlyList<CompanyCrafterBinding>? Bindings = null,
+    IReadOnlyList<CompanyCharacterApprovalView>? Approvals = null);
 
 public sealed record CompanyWorkforceRow(
     string Key,
@@ -53,24 +57,38 @@ public sealed record CompanyWorkforceRow(
     int CommissionCount,
     string? AvatarUrl)
 {
+    /// <summary>The person's active approvals, main character first.</summary>
+    public IReadOnlyList<CompanyCharacterApprovalView> Approvals { get; init; } = [];
+
+    public string? AccountDisplayName { get; init; }
+
     public bool HasCharacterProfile => RecordIds.Count > 0;
 
-    // Account-backed rows are prospective or actual members;
-    // every other row is a company-owned contractor record.
-    public bool IsMemberSide => AccountProfileId.HasValue;
+    public bool IsMemberSide => Relationship is
+        CompanyWorkforceRelationship.Owner or
+        CompanyWorkforceRelationship.Operator or
+        CompanyWorkforceRelationship.Crafter or
+        CompanyWorkforceRelationship.Requested;
+
+    public bool IsFreelancer => Relationship is
+        CompanyWorkforceRelationship.Contractor or
+        CompanyWorkforceRelationship.Invited;
+
+    public bool IsUnlinked => Relationship == CompanyWorkforceRelationship.NoAccount;
 
     public bool Matches(CompanyWorkforceFilter filter) => filter switch
     {
         CompanyWorkforceFilter.Members => IsMemberSide,
-        CompanyWorkforceFilter.Contractors => !IsMemberSide,
+        CompanyWorkforceFilter.Contractors => IsFreelancer,
         _ => true
     };
 }
 
 /// <summary>
-/// Projects authenticated memberships, company crafter records, account bindings and
-/// invitations into one row per person. Membership identity is the stable account profile id;
-/// a crafter record bound to an active or pending member folds into that member's row.
+/// Projects memberships, character approvals, company crafter records, account bindings and
+/// invitations into one row per person. A person is an account that is a member/requester or
+/// holds an active character approval; every crafter record their approvals (and, for members,
+/// their bindings) point at folds into that one row. Each crafter record belongs to at most one row.
 /// </summary>
 public static class CompanyWorkforceProjection
 {
@@ -97,92 +115,174 @@ public static class CompanyWorkforceProjection
         var candidatesById = candidates
             .GroupBy(candidate => candidate.LegacyCrafterId)
             .ToDictionary(group => group.Key, group => group.First());
+        var approvalsKnown = hosted.Approvals != null;
+        var approvals = (hosted.Approvals ?? [])
+            .Where(approval => approval.IsActive)
+            .GroupBy(approval => approval.ApprovalId)
+            .Select(group => group.First())
+            .OrderBy(approval => approval.ApprovedAtUtc)
+            .ThenBy(approval => approval.ApprovalId)
+            .ToArray();
+        var commissionsByAssignee = orders
+            .Where(order => order.AssignedCrafterId.HasValue)
+            .GroupBy(order => order.AssignedCrafterId!.Value)
+            .ToDictionary(group => group.Key, group => group.Count());
+
+        // A record named by approvals of two accounts belongs to the earliest approval's account.
+        var approvalOwnerByRecord = new Dictionary<Guid, Guid>();
+        foreach (var approval in approvals)
+        {
+            approvalOwnerByRecord.TryAdd(approval.CrafterId, approval.AccountProfileId);
+        }
+
+        var members = ResolveMembers(hosted).ToArray();
+        var memberIds = members.Select(member => member.AccountProfileId).ToHashSet();
+        var people = members
+            .Concat(approvals
+                .Select(approval => approval.AccountProfileId)
+                .Distinct()
+                .Where(accountId => !memberIds.Contains(accountId))
+                .Select(accountId => new WorkforcePerson(accountId, null, null, null, null)))
+            .ToArray();
+        var personIds = people.Select(person => person.AccountProfileId).ToHashSet();
 
         var rows = new List<CompanyWorkforceRow>();
         var consumedRecords = new HashSet<Guid>();
 
-        foreach (var person in ResolveMembers(hosted))
+        foreach (var person in people)
         {
-            var recordIds = bindings
-                .Where(binding => binding.AccountProfileId == person.AccountProfileId)
-                .Select(binding => binding.LegacyCrafterId)
+            var accountId = person.AccountProfileId;
+            var personApprovals = approvals.Where(approval => approval.AccountProfileId == accountId).ToArray();
+            var main = personApprovals
+                .OrderByDescending(approval => commissionsByAssignee.GetValueOrDefault(approval.CrafterId))
+                .ThenBy(approval => approval.ApprovedAtUtc)
+                .ThenBy(approval => approval.ApprovalId)
+                .FirstOrDefault();
+            var orderedApprovals = main == null
+                ? personApprovals
+                : personApprovals.Where(approval => approval != main).Prepend(main).ToArray();
+
+            // Approved records first (main character first); members also keep their bound records.
+            var recordIds = orderedApprovals
+                .Select(approval => approval.CrafterId)
+                .Where(recordId => approvalOwnerByRecord[recordId] == accountId)
+                .Concat(person.State == null
+                    ? []
+                    : bindings
+                        .Where(binding => binding.AccountProfileId == accountId &&
+                                          (!approvalOwnerByRecord.TryGetValue(binding.LegacyCrafterId, out var owner) || owner == accountId))
+                        .Select(binding => binding.LegacyCrafterId))
                 .Distinct()
                 .ToArray();
             consumedRecords.UnionWith(recordIds);
-            var request = person.State == "pending"
-                ? requests.FirstOrDefault(item => item.AccountProfileId == person.AccountProfileId)
+
+            var accountName = orderedApprovals
+                                  .Select(approval => approval.AccountDisplayName)
+                                  .FirstOrDefault(name => !string.IsNullOrWhiteSpace(name))
+                              ?? person.DisplayName;
+            var characterCount = personApprovals
+                .Select(approval => approval.LodestoneCharacterId)
+                .Distinct(StringComparer.Ordinal)
+                .Count();
+            var displayName = main == null
+                ? person.DisplayName ?? accountName ?? "Unnamed crafter"
+                : FirstText(
+                    main.CharacterName,
+                    recordsById.GetValueOrDefault(main.CrafterId)?.DisplayName,
+                    candidatesById.GetValueOrDefault(main.CrafterId)?.DisplayName,
+                    accountName) ?? "Unnamed crafter";
+
+            var invitation = person.State == null
+                ? activeInvitations.FirstOrDefault(item => item.LegacyCrafterId is { } id && recordIds.Contains(id))
                 : null;
-            var relationship = person.State == "pending"
-                ? CompanyWorkforceRelationship.Requested
-                : person.Role switch
+            var (relationship, access) = person.State switch
+            {
+                null when invitation != null => (CompanyWorkforceRelationship.Invited, CompanyWorkforceAccess.Pending),
+                null => (CompanyWorkforceRelationship.Contractor, CompanyWorkforceAccess.None),
+                "pending" => (CompanyWorkforceRelationship.Requested, CompanyWorkforceAccess.Pending),
+                _ => (person.Role switch
                 {
                     "owner" => CompanyWorkforceRelationship.Owner,
                     "operator" => CompanyWorkforceRelationship.Operator,
                     _ => CompanyWorkforceRelationship.Crafter
-                };
-            var assignmentIds = recordIds.Append(person.AccountProfileId).ToHashSet();
+                }, CompanyWorkforceAccess.Active)
+            };
+
+            var assignmentIds = recordIds.Append(accountId).ToHashSet();
             rows.Add(new CompanyWorkforceRow(
-                $"account:{person.AccountProfileId:N}",
-                person.DisplayName,
-                person.Member == null
-                    ? null
-                    : person.State == "pending"
-                        ? $"Requested {person.Member.RequestedAtUtc.ToLocalTime():MMM d}"
-                        : person.Member.DiscordLinked ? "Discord linked" : "Discord not linked",
+                $"account:{accountId:N}",
+                displayName,
+                FormatPersonSecondary(person, main, recordsById, accountName, characterCount),
                 relationship,
-                person.State == "pending" ? CompanyWorkforceAccess.Pending : CompanyWorkforceAccess.Active,
-                person.AccountProfileId,
+                access,
+                accountId,
                 person.Member,
-                request,
-                null,
+                person.State == "pending"
+                    ? requests.FirstOrDefault(item => item.AccountProfileId == accountId)
+                    : null,
+                invitation,
                 recordIds,
                 ActiveOrdersFor(orders, assignmentIds),
-                orders.Count(order => order.AssignedCrafterId is { } id && assignmentIds.Contains(id)),
+                CountCommissions(orders, assignmentIds),
                 recordIds.Select(id => recordsById.GetValueOrDefault(id)?.LodestoneAvatarUrl)
-                    .FirstOrDefault(url => !string.IsNullOrWhiteSpace(url))));
+                    .FirstOrDefault(url => !string.IsNullOrWhiteSpace(url)))
+            {
+                Approvals = orderedApprovals,
+                AccountDisplayName = accountName
+            });
         }
 
-        var contractorIds = recordsById.Keys
+        var residualIds = recordsById.Keys
             .Concat(candidatesById.Keys)
             .Where(id => !consumedRecords.Contains(id))
-            .Distinct();
-        foreach (var recordId in contractorIds)
+            .Distinct()
+            .ToArray();
+        // Orders assigned to an account bound to a residual record (e.g. a former member) stay
+        // that record's history unless the account is a person row; each account counts once.
+        var residualBindings = bindings
+            .Where(binding => !personIds.Contains(binding.AccountProfileId) && !consumedRecords.Contains(binding.LegacyCrafterId))
+            .ToArray();
+        foreach (var recordId in residualIds)
         {
             recordsById.TryGetValue(recordId, out var record);
             candidatesById.TryGetValue(recordId, out var candidate);
             var invitation = activeInvitations.FirstOrDefault(item => item.LegacyCrafterId == recordId);
-            // Orders assigned to an account bound to this record (e.g. a former member) remain
-            // record history, but each account counts on exactly one record.
-            var assignmentIds = AssignmentIdsForRecord(recordId, bindings);
+            // Without approvals we cannot tell whether an account claims this record; keep it a freelancer.
+            var (relationship, access) = invitation != null
+                ? (CompanyWorkforceRelationship.Invited, CompanyWorkforceAccess.Pending)
+                : approvalsKnown
+                    ? (CompanyWorkforceRelationship.NoAccount, CompanyWorkforceAccess.None)
+                    : (CompanyWorkforceRelationship.Contractor, CompanyWorkforceAccess.None);
+            var assignmentIds = AssignmentIdsForRecord(recordId, residualBindings);
             rows.Add(new CompanyWorkforceRow(
                 $"record:{recordId:N}",
                 record?.DisplayName ?? candidate?.DisplayName ?? "Unnamed freelancer",
                 record != null ? FormatLocation(record.WorldName, record.DataCenter) : FormatLocation(candidate?.WorldName, null),
-                invitation != null ? CompanyWorkforceRelationship.Invited : CompanyWorkforceRelationship.Contractor,
-                invitation != null ? CompanyWorkforceAccess.Pending : CompanyWorkforceAccess.None,
+                relationship,
+                access,
                 null,
                 null,
                 null,
                 invitation,
                 [recordId],
                 ActiveOrdersFor(orders, assignmentIds),
-                orders.Count(order => order.AssignedCrafterId is { } id && assignmentIds.Contains(id)),
+                CountCommissions(orders, assignmentIds),
                 string.IsNullOrWhiteSpace(record?.LodestoneAvatarUrl) ? null : record.LodestoneAvatarUrl));
         }
 
         return rows
-            .OrderBy(row => row.IsMemberSide ? 0 : 1)
+            .OrderBy(row => row.IsMemberSide ? 0 : row.IsUnlinked ? 2 : 1)
             .ThenBy(row => row.Relationship)
             .ThenBy(row => row.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToArray();
     }
 
     /// <summary>
-    /// Assignee ids whose orders belong to a contractor record: the record itself plus each
-    /// bound account whose canonical record (lowest record id among its bindings) it is, so an
-    /// account bound to several records never has its orders counted more than once.
+    /// Assignee ids whose orders belong to a crafter record: the record itself plus each bound
+    /// account whose canonical record (lowest record id among its bindings) it is, so an account
+    /// bound to several records never has its orders counted more than once.
     /// </summary>
-    public static IReadOnlySet<Guid> AssignmentIdsForRecord(Guid recordId, IReadOnlyList<CompanyCrafterBinding> bindings)
+    private static IReadOnlySet<Guid> AssignmentIdsForRecord(Guid recordId, IReadOnlyList<CompanyCrafterBinding> bindings)
     {
         var ids = new HashSet<Guid> { recordId };
         foreach (var account in bindings.GroupBy(binding => binding.AccountProfileId))
@@ -218,6 +318,45 @@ public static class CompanyWorkforceProjection
         .OrderByDescending(order => order.CommissionedAtUtc)
         .ToArray();
 
+    private static int CountCommissions(IReadOnlyList<TradeOrder> orders, IReadOnlySet<Guid> assignmentIds) =>
+        orders.Count(order => order.AssignedCrafterId is { } id && assignmentIds.Contains(id));
+
+    private static string? FormatPersonSecondary(
+        WorkforcePerson person,
+        CompanyCharacterApprovalView? main,
+        IReadOnlyDictionary<Guid, TradeCrafterProfile> recordsById,
+        string? accountName,
+        int characterCount)
+    {
+        var requested = person is { State: "pending", Member: { } requester }
+            ? $"Requested {requester.RequestedAtUtc.ToLocalTime():MMM d}"
+            : null;
+        if (main == null)
+        {
+            // No approved character: today's member line.
+            return person.Member == null
+                ? null
+                : requested ?? (person.Member.DiscordLinked ? "Discord linked" : "Discord not linked");
+        }
+
+        var parts = new List<string?>
+        {
+            FirstText(main.HomeWorld, recordsById.GetValueOrDefault(main.CrafterId)?.WorldName),
+            accountName
+        };
+        if (characterCount > 1)
+        {
+            parts.Add(characterCount == 2 ? "+1 character" : $"+{characterCount - 1} characters");
+        }
+
+        parts.Add(requested);
+        var text = string.Join(" · ", parts.Where(part => !string.IsNullOrWhiteSpace(part)));
+        return text.Length == 0 ? null : text;
+    }
+
+    private static string? FirstText(params string?[] values) =>
+        values.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+
     private static IEnumerable<WorkforcePerson> ResolveMembers(CompanyWorkforceHostedFacts hosted)
     {
         if (hosted.Members != null)
@@ -236,5 +375,6 @@ public static class CompanyWorkforceProjection
             .Select(member => new WorkforcePerson(member.AccountProfileId, member.DisplayName, member.Role, "active", null));
     }
 
-    private sealed record WorkforcePerson(Guid AccountProfileId, string DisplayName, string Role, string State, CompanyMember? Member);
+    // State is null for an approval-only person (a freelancer with no membership).
+    private sealed record WorkforcePerson(Guid AccountProfileId, string? DisplayName, string? Role, string? State, CompanyMember? Member);
 }
