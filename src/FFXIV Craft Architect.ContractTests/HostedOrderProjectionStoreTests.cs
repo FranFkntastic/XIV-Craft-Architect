@@ -691,8 +691,7 @@ public sealed class HostedOrderProjectionStoreTests
             CenterAuthorityOperation.Command => Service.AcceptDeliveryAsync(Current),
             CenterAuthorityOperation.Recovery => Service.RecoverParticipantAsync(Current),
             CenterAuthorityOperation.Claim => Service.IssueClaimLinkAsync(Current),
-            CenterAuthorityOperation.Identity => Service.ConfirmIdentityAsync(Current, new TradeCrafterProfile
-            { CompanyProfileId = Current.Order.CompanyProfileId, DisplayName = "Test", LodestoneCharacterId = "123" }, "123"),
+            CenterAuthorityOperation.Identity => Service.ConfirmIdentityAsync(Current, "123"),
             _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, null)
         };
         public static async Task<CenterOperationFixture> CreateAsync(
