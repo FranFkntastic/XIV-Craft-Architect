@@ -1,6 +1,18 @@
 using FFXIV_Craft_Architect.Core.Models;
+using FFXIV_Craft_Architect.LodestoneLookup.Services.ProfileHosting;
 
 namespace FFXIV_Craft_Architect.LodestoneLookup.Services.TradeCompanies;
+
+/// <summary>
+/// The 409 a commissioner sees when the confirmed character already stands approved for
+/// another account: which approval blocks it, whose it is, and since when.
+/// </summary>
+public sealed record CharacterApprovalConflictResponse(
+    string Error,
+    string Message,
+    Guid ApprovalId,
+    string? ApprovedAccountDisplayName,
+    DateTimeOffset ApprovedAtUtc);
 
 /// <summary>
 /// Turns a commissioner's identity confirmation into a standing character approval.
@@ -9,117 +21,161 @@ namespace FFXIV_Craft_Architect.LodestoneLookup.Services.TradeCompanies;
 /// </summary>
 public sealed class CompanyCharacterApprovalService(
     SqliteMembershipStore memberships,
+    SqliteProfileHostStore profiles,
     ILogger<CompanyCharacterApprovalService> logger)
 {
     public const string ApprovedForAnotherAccountCode = "character_approved_for_another_account";
 
     public const string ApprovedForAnotherAccountMessage =
-        "This character is already approved for a different Discord account in this company, " +
-        "so this claim cannot be confirmed. Reject the claim instead.";
+        "This character is already approved for a different Discord account in this company. " +
+        "Revoking that approval allows this confirmation.";
+
+    private static readonly string[] ProfileActorPrefixes = ["company-grant:", "account-profile:"];
 
     /// <summary>
-    /// The other account's active approval that forbids confirming this claim's account
-    /// as the character, or null when the confirmation may proceed. Claims without
-    /// account evidence never create approvals, so they are not checked.
+    /// Records, before the confirmation commits, the approval that confirming this
+    /// claim implies. The active-character unique index decides between concurrent
+    /// confirmations: a Conflict result means another account holds the character and
+    /// the confirmation must not commit; Applied means this call created the approval
+    /// and the caller must release it if the commit does not happen; Replayed means the
+    /// account already held it. Null means the confirmation implies no approval (no
+    /// account evidence, or a confirmation the workflow will refuse anyway).
     /// </summary>
-    public async Task<CompanyCharacterApproval?> FindConfirmationConflictAsync(
-        CompanyId companyId,
-        CompanyCommissionClaim? claim,
-        string? lodestoneCharacterId,
+    public async Task<CharacterApprovalMutationResult?> ReserveConfirmationAsync(
+        TradeCompanyCommission? commission,
+        ConfirmCompanyCommissionIdentityCommand confirm,
+        string approvedByActorId,
         CancellationToken cancellationToken = default)
     {
-        if (claim?.AccountEvidence is not { ProfileId: var accountProfileId } ||
-            accountProfileId == Guid.Empty)
+        if (commission?.ActiveClaim?.AccountEvidence is not { ProfileId: var accountProfileId } ||
+            accountProfileId == Guid.Empty ||
+            confirm.CrafterId == Guid.Empty ||
+            SqliteMembershipStore.NormalizeApprovalLodestoneId(confirm.LodestoneCharacterId) is not { } lodestone ||
+            !string.Equals(
+                commission.ClaimantCharacter?.LodestoneCharacterId,
+                confirm.LodestoneCharacterId,
+                StringComparison.Ordinal))
         {
             return null;
         }
 
-        var approval = await memberships.LoadActiveCharacterApprovalAsync(
-            companyId,
-            lodestoneCharacterId,
+        return await memberships.RecordCharacterApprovalAsync(
+            commission.CompanyId,
+            accountProfileId,
+            lodestone,
+            confirm.CrafterId,
+            approvedByActorId,
+            CharacterApprovalSource.CommissionerConfirmation,
             cancellationToken);
-        return approval != null && approval.AccountProfileId != accountProfileId
-            ? approval
-            : null;
     }
 
     /// <summary>
-    /// Records the approval a committed identity confirmation implies. The commission
-    /// has already committed, so a failure here is logged rather than thrown; its only
-    /// consequence is that this account's next claim for the character is reviewed again.
+    /// Whether the stored commission carries the confirmation the approval was reserved for.
     /// </summary>
-    public async Task RecordConfirmedClaimAsync(
-        TradeCompanyCommission commission,
-        CancellationToken cancellationToken = default)
+    public static bool IsConfirmedBy(TradeCompanyCommission? commission, CompanyCharacterApproval approval) =>
+        commission?.Gates.Identity is { State: CompanyCommissionClearanceState.Satisfied } identity &&
+        string.Equals(
+            SqliteMembershipStore.NormalizeApprovalLodestoneId(identity.LodestoneCharacterId),
+            approval.LodestoneCharacterId,
+            StringComparison.Ordinal) &&
+        commission.ActiveClaim?.AccountEvidence?.ProfileId == approval.AccountProfileId;
+
+    /// <summary>
+    /// Undoes an approval this request reserved when its confirmation did not commit.
+    /// It never throws: a release that fails leaves a standing approval no commission
+    /// backs, so it is logged with everything needed to remove it by hand.
+    /// </summary>
+    public async Task ReleaseReservationAsync(
+        CompanyCharacterApproval reservation,
+        Guid commissionId,
+        string why)
     {
-        var claim = commission.ActiveClaim;
-        if (claim?.AccountEvidence is not { } evidence || evidence.ProfileId == Guid.Empty)
-        {
-            return;
-        }
-
-        var identity = commission.Gates.Identity;
-        var lodestone = SqliteMembershipStore.NormalizeApprovalLodestoneId(identity.LodestoneCharacterId);
-        if (identity.State != CompanyCommissionClearanceState.Satisfied ||
-            lodestone == null ||
-            claim.CrafterId is not { } crafterId ||
-            crafterId == Guid.Empty ||
-            string.IsNullOrWhiteSpace(identity.ConfirmedByActorId))
-        {
-            logger.LogWarning(
-                "Confirmed claim {ClaimId} on commission {CommissionId} in company {CompanyId} for account {AccountProfileId} was not recorded as a character approval: identity {IdentityState}, Lodestone {LodestoneCharacterId}, crafter {CrafterId}, confirmed by {ConfirmedBy}.",
-                claim.ClaimId,
-                commission.CommissionId,
-                commission.CompanyId,
-                evidence.ProfileId,
-                identity.State,
-                lodestone ?? "none",
-                claim.CrafterId?.ToString("D") ?? "none",
-                identity.ConfirmedByActorId ?? "none");
-            return;
-        }
-
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         try
         {
-            var result = await memberships.RecordCharacterApprovalAsync(
-                commission.CompanyId,
-                evidence.ProfileId,
-                lodestone,
-                crafterId,
-                identity.ConfirmedByActorId,
-                CharacterApprovalSource.CommissionerConfirmation,
-                cancellationToken);
-            if (result.Status == CharacterApprovalMutationStatus.Conflict)
+            if (await memberships.DeleteReservedCharacterApprovalAsync(
+                    reservation.CompanyId,
+                    reservation.ApprovalId,
+                    timeout.Token))
             {
-                logger.LogWarning(
-                    "Confirmed claim {ClaimId} on commission {CommissionId} in company {CompanyId}: Lodestone {LodestoneCharacterId} is approved for account {ApprovedAccountProfileId}, so account {AccountProfileId} (crafter {CrafterId}) was not approved.",
-                    claim.ClaimId,
-                    commission.CommissionId,
-                    commission.CompanyId,
-                    lodestone,
-                    result.Approval?.AccountProfileId,
-                    evidence.ProfileId,
-                    crafterId);
+                logger.LogInformation(
+                    "Released character approval {ApprovalId} reserved for account {AccountProfileId} as Lodestone {LodestoneCharacterId} in company {CompanyId}: the confirmation on commission {CommissionId} did not commit ({Reason}).",
+                    reservation.ApprovalId,
+                    reservation.AccountProfileId,
+                    reservation.LodestoneCharacterId,
+                    reservation.CompanyId,
+                    commissionId,
+                    why);
+                return;
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
             logger.LogWarning(
-                "Recording the character approval for company {CompanyId}, commission {CommissionId}, account {AccountProfileId}, crafter {CrafterId} timed out after the commission committed; the next claim will be reviewed again.",
-                commission.CompanyId,
-                commission.CommissionId,
-                evidence.ProfileId,
-                crafterId);
+                "Could not release character approval {ApprovalId} for account {AccountProfileId} as Lodestone {LodestoneCharacterId} in company {CompanyId} after the confirmation on commission {CommissionId} did not commit ({Reason}): the reserved row was no longer an unrevoked commissioner confirmation.",
+                reservation.ApprovalId,
+                reservation.AccountProfileId,
+                reservation.LodestoneCharacterId,
+                reservation.CompanyId,
+                commissionId,
+                why);
         }
         catch (Exception exception)
         {
             logger.LogWarning(
                 exception,
-                "Recording the character approval for company {CompanyId}, commission {CommissionId}, account {AccountProfileId}, crafter {CrafterId} failed after the commission committed; the next claim will be reviewed again.",
-                commission.CompanyId,
-                commission.CommissionId,
-                evidence.ProfileId,
-                crafterId);
+                "Releasing character approval {ApprovalId} for account {AccountProfileId} as Lodestone {LodestoneCharacterId} in company {CompanyId} failed after the confirmation on commission {CommissionId} did not commit ({Reason}); the approval still stands and must be revoked or removed.",
+                reservation.ApprovalId,
+                reservation.AccountProfileId,
+                reservation.LodestoneCharacterId,
+                reservation.CompanyId,
+                commissionId,
+                why);
         }
+    }
+
+    public async Task<CharacterApprovalConflictResponse> DescribeConflictAsync(
+        CompanyCharacterApproval conflicting,
+        CancellationToken cancellationToken = default) =>
+        new(
+            ApprovedForAnotherAccountCode,
+            ApprovedForAnotherAccountMessage,
+            conflicting.ApprovalId,
+            await ResolveAccountDisplayNameAsync(conflicting.AccountProfileId, cancellationToken),
+            conflicting.ApprovedAtUtc);
+
+    /// <summary>
+    /// The account's profile display name, as the membership list shows it.
+    /// </summary>
+    public async Task<string?> ResolveAccountDisplayNameAsync(
+        Guid accountProfileId,
+        CancellationToken cancellationToken = default)
+    {
+        if (accountProfileId == Guid.Empty)
+        {
+            return null;
+        }
+        var profile = await profiles.LoadProfileAsync(accountProfileId.ToString("D"), cancellationToken);
+        return string.IsNullOrWhiteSpace(profile?.DisplayName) ? null : profile.DisplayName.Trim();
+    }
+
+    /// <summary>
+    /// The display name behind an actor id that names an account profile, or null for
+    /// actors that do not (system and migration actors).
+    /// </summary>
+    public async Task<string?> ResolveActorDisplayNameAsync(
+        string? actorId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(actorId))
+        {
+            return null;
+        }
+        foreach (var prefix in ProfileActorPrefixes)
+        {
+            if (actorId.StartsWith(prefix, StringComparison.Ordinal) &&
+                Guid.TryParse(actorId[prefix.Length..], out var profileId))
+            {
+                return await ResolveAccountDisplayNameAsync(profileId, cancellationToken);
+            }
+        }
+        return null;
     }
 }

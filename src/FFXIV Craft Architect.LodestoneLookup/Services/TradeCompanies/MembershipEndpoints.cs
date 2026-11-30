@@ -105,6 +105,22 @@ public sealed record LegacyCrafterBindingResponse(
 public sealed record CompanyCrafterBindingResponse(
     Guid LegacyCrafterId,
     Guid AccountProfileId);
+public sealed record CompanyCharacterApprovalResponse(
+    Guid ApprovalId,
+    Guid AccountProfileId,
+    string? AccountDisplayName,
+    string LodestoneCharacterId,
+    Guid CrafterId,
+    string? CharacterName,
+    string? HomeWorld,
+    DateTimeOffset ApprovedAtUtc,
+    string? ApprovedByDisplayName,
+    string Source,
+    DateTimeOffset? RevokedAtUtc);
+public sealed record CompanyCharacterApprovalRevocationResponse(
+    // "revoked" when this request ended the approval, "already_revoked" when it had ended before.
+    string Outcome,
+    CompanyCharacterApprovalResponse Approval);
 public sealed record LegacyCrafterMigrationResponse(
     IReadOnlyList<LegacyCrafterCandidateResponse> LegacyCrafters,
     IReadOnlyList<LegacyCrafterBindingResponse> Bindings);
@@ -537,6 +553,123 @@ public static class MembershipEndpoints
                 return result.Status == CrafterAccountBindingMutationStatus.NotFound
                     ? Results.NotFound()
                     : Results.NoContent();
+            });
+
+        // Standing character approvals: which account a commissioner approved as which
+        // Lodestone character. Revoking one is the only way it ends; it changes no
+        // existing commission, only sends that account's next claim as the character to
+        // identity review.
+        companies.MapGet(
+            "/{companyId}/character-approvals",
+            async (
+                string companyId,
+                bool? includeRevoked,
+                HttpRequest request,
+                ProfileHostOptions options,
+                MembershipAccessResolver accessResolver,
+                ProfileHostedTradeCompanyService companyService,
+                SqliteMembershipStore memberships,
+                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCharacterApprovalService characterApprovals,
+                CancellationToken cancellationToken) =>
+            {
+                var authorization = await AuthorizeCompanyAdministratorAsync(
+                    companyId,
+                    request,
+                    options,
+                    accessResolver,
+                    companyService,
+                    cancellationToken);
+                if (authorization.Error != null)
+                {
+                    return authorization.Error;
+                }
+
+                var approvals = await memberships.LoadCharacterApprovalsAsync(
+                    authorization.CompanyId,
+                    includeRevoked == true,
+                    cancellationToken);
+                var crafters = (await crafterAccounts.LoadCompanyCraftersAsync(
+                        authorization.CompanyId,
+                        cancellationToken))
+                    .GroupBy(item => item.Crafter.Id)
+                    .ToDictionary(group => group.Key, group => group.First().Crafter);
+                var response = new List<CompanyCharacterApprovalResponse>(approvals.Count);
+                foreach (var approval in approvals)
+                {
+                    response.Add(await ToApprovalResponseAsync(
+                        approval,
+                        crafters.GetValueOrDefault(approval.CrafterId),
+                        characterApprovals,
+                        cancellationToken));
+                }
+                return Results.Ok(response);
+            });
+
+        companies.MapPost(
+            "/{companyId}/character-approvals/{approvalId:guid}/revoke",
+            async (
+                string companyId,
+                Guid approvalId,
+                HttpRequest request,
+                ProfileHostOptions options,
+                MembershipAccessResolver accessResolver,
+                ProfileHostedTradeCompanyService companyService,
+                SqliteMembershipStore memberships,
+                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCharacterApprovalService characterApprovals,
+                ILoggerFactory loggerFactory,
+                CancellationToken cancellationToken) =>
+            {
+                var authorization = await AuthorizeCompanyAdministratorAsync(
+                    companyId,
+                    request,
+                    options,
+                    accessResolver,
+                    companyService,
+                    cancellationToken);
+                if (authorization.Error != null)
+                {
+                    return authorization.Error;
+                }
+
+                // The same actor form a commissioner's identity confirmation records.
+                var actorId = $"company-grant:{authorization.Account!.ProfileId:D}";
+                var result = await memberships.RevokeCharacterApprovalAsync(
+                    authorization.CompanyId,
+                    approvalId,
+                    actorId,
+                    cancellationToken);
+                if (result.Status == CharacterApprovalMutationStatus.NotFound || result.Approval == null)
+                {
+                    return Results.NotFound(new MembershipErrorResponse(
+                        "character_approval_not_found",
+                        "This company has no character approval with that id."));
+                }
+
+                var revoked = result.Status == CharacterApprovalMutationStatus.Applied;
+                if (revoked)
+                {
+                    loggerFactory.CreateLogger(nameof(MembershipEndpoints)).LogInformation(
+                        "Revoked character approval {ApprovalId} in company {CompanyId} (account {AccountProfileId}, Lodestone {LodestoneCharacterId}) by {ActorId}.",
+                        result.Approval.ApprovalId,
+                        authorization.CompanyId,
+                        result.Approval.AccountProfileId,
+                        result.Approval.LodestoneCharacterId,
+                        actorId);
+                }
+                var crafter = (await crafterAccounts.LoadCompanyCraftersAsync(
+                        authorization.CompanyId,
+                        cancellationToken))
+                    .FirstOrDefault(item => item.Crafter.Id == result.Approval.CrafterId)
+                    ?.Crafter;
+                return Results.Ok(new CompanyCharacterApprovalRevocationResponse(
+                    revoked ? "revoked" : "already_revoked",
+                    await ToApprovalResponseAsync(
+                        result.Approval,
+                        crafter,
+                        characterApprovals,
+                        cancellationToken)));
             });
 
         companies.MapPost(
@@ -1516,6 +1649,30 @@ public static class MembershipEndpoints
                 : delivery.Sent ? "sent" : "failed",
             delivery?.RecipientName ?? invitation.DiscordDelivery?.RecipientName,
             delivery?.Code ?? invitation.DiscordDelivery?.Code);
+
+    private static async Task<CompanyCharacterApprovalResponse> ToApprovalResponseAsync(
+        CompanyCharacterApproval approval,
+        TradeCrafterProfile? crafter,
+        CompanyCharacterApprovalService characterApprovals,
+        CancellationToken cancellationToken) =>
+        new(
+            approval.ApprovalId,
+            approval.AccountProfileId,
+            await characterApprovals.ResolveAccountDisplayNameAsync(
+                approval.AccountProfileId,
+                cancellationToken),
+            approval.LodestoneCharacterId,
+            approval.CrafterId,
+            string.IsNullOrWhiteSpace(crafter?.DisplayName) ? null : crafter.DisplayName,
+            string.IsNullOrWhiteSpace(crafter?.WorldName) ? null : crafter.WorldName,
+            approval.ApprovedAtUtc,
+            await characterApprovals.ResolveActorDisplayNameAsync(
+                approval.ApprovedByActorId,
+                cancellationToken),
+            approval.Source == CharacterApprovalSource.Backfill
+                ? "backfill"
+                : "commissioner_confirmation",
+            approval.RevokedAtUtc);
 
     private static async Task<string?> ResolveLegacyCrafterNameAsync(
         LegacyCrafterAccountResolver crafterAccounts,

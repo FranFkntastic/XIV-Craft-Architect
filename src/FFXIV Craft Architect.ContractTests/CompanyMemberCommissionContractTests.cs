@@ -664,6 +664,110 @@ public sealed class CompanyMemberCommissionContractTests
             (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.Gates.Identity.State);
     }
 
+    // The approval and the commission live in separate databases, so a confirmation
+    // reserves its approval before committing. A confirmation whose commit is refused, or
+    // that loses the character to another account's confirmation, must leave neither a
+    // standing approval nor a satisfied identity gate; otherwise the wrong person is
+    // silently treated as approved.
+    [Fact]
+    public async Task ConfirmationThatFailsToCommitOrLosesTheCharacterLeavesNoApproval()
+    {
+        await using var fixture = await MemberCommissionFixture.CreateAsync();
+        var winner = await fixture.CreateAccountAsync("Approved crafter");
+        var loser = await fixture.CreateAccountAsync("Other account");
+        var crafterId = await fixture.PutCompanyCrafterAsync(MemberCommissionFixture.ClaimLodestoneId);
+        var companyId = new CompanyId(fixture.Company.Id);
+        using (var claimed = await fixture.ClaimPortableAsync(
+                   (await fixture.IssueCurrentClaimCapabilityAsync()).PlaintextToken,
+                   loser))
+        {
+            Assert.True(claimed.IsSuccessStatusCode, await claimed.Content.ReadAsStringAsync());
+        }
+
+        using (var refused = await fixture.ConfirmIdentityAsync(
+                   crafterId,
+                   MemberCommissionFixture.ClaimLodestoneId,
+                   staleRevision: true))
+        {
+            Assert.False(refused.IsSuccessStatusCode, await refused.Content.ReadAsStringAsync());
+        }
+        Assert.Empty(await fixture.Memberships.LoadCharacterApprovalsAsync(companyId, includeRevoked: true));
+        Assert.Equal(
+            CompanyCommissionClearanceState.Pending,
+            (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.Gates.Identity.State);
+
+        // Another commission's confirmation of the same character for another account
+        // lands first.
+        var won = await fixture.Memberships.RecordCharacterApprovalAsync(
+            companyId,
+            winner.ProfileId,
+            MemberCommissionFixture.ClaimLodestoneId,
+            crafterId,
+            $"company-grant:{fixture.Owner.ProfileId:D}",
+            CharacterApprovalSource.CommissionerConfirmation);
+        Assert.Equal(CharacterApprovalMutationStatus.Applied, won.Status);
+
+        using var lost = await fixture.ConfirmIdentityAsync(crafterId, MemberCommissionFixture.ClaimLodestoneId);
+        Assert.Equal(HttpStatusCode.Conflict, lost.StatusCode);
+        var conflict = await lost.Content.ReadFromJsonAsync<CharacterApprovalConflictResponse>();
+        Assert.Equal(CompanyCharacterApprovalService.ApprovedForAnotherAccountCode, conflict!.Error);
+        Assert.Equal(won.Approval!.ApprovalId, conflict.ApprovalId);
+        Assert.Equal("Approved crafter", conflict.ApprovedAccountDisplayName);
+        Assert.Equal(
+            CompanyCommissionClearanceState.Pending,
+            (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.Gates.Identity.State);
+        Assert.Equal(
+            winner.ProfileId,
+            Assert.Single(await fixture.Memberships.LoadCharacterApprovalsAsync(companyId, includeRevoked: true))
+                .AccountProfileId);
+    }
+
+    // Revocation is the commissioner's only control over identity. If it silently does
+    // not take effect, the next claim by that account is auto-cleared and nobody can tell.
+    [Fact]
+    public async Task RevokedApprovalSendsTheNextClaimToReviewAndLeavesClearedClaimsAlone()
+    {
+        await using var fixture = await MemberCommissionFixture.CreateAsync();
+        var claimant = await fixture.CreateAccountAsync("Approved crafter");
+        var crafterId = await fixture.PutCompanyCrafterAsync(MemberCommissionFixture.ClaimLodestoneId);
+        await fixture.ClaimAndConfirmThenRejectAsync(claimant, crafterId);
+        using (var cleared = await fixture.ClaimPortableAsync(
+                   (await fixture.IssueCurrentClaimCapabilityAsync()).PlaintextToken,
+                   claimant))
+        {
+            Assert.True(cleared.IsSuccessStatusCode, await cleared.Content.ReadAsStringAsync());
+        }
+        var clearedClaim = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!;
+        Assert.Equal(CompanyCommissionClearanceState.Satisfied, clearedClaim.Gates.Identity.State);
+
+        var approval = await fixture.Memberships.LoadActiveCharacterApprovalAsync(
+            new CompanyId(fixture.Company.Id),
+            claimant.ProfileId,
+            MemberCommissionFixture.ClaimLodestoneId);
+        using (var revoked = await fixture.RevokeApprovalAsync(approval!.ApprovalId))
+        {
+            Assert.True(revoked.IsSuccessStatusCode, await revoked.Content.ReadAsStringAsync());
+            Assert.Equal(
+                "revoked",
+                (await revoked.Content.ReadFromJsonAsync<CompanyCharacterApprovalRevocationResponse>())!.Outcome);
+        }
+        var afterRevoke = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!;
+        Assert.Equal(CompanyCommissionClearanceState.Satisfied, afterRevoke.Gates.Identity.State);
+        Assert.Equal(clearedClaim.ActiveClaim!.ClaimId, afterRevoke.ActiveClaim!.ClaimId);
+
+        using (var rejected = await fixture.RejectClaimAsync())
+        {
+            Assert.True(rejected.IsSuccessStatusCode, await rejected.Content.ReadAsStringAsync());
+        }
+        using var again = await fixture.ClaimPortableAsync(
+            (await fixture.IssueCurrentClaimCapabilityAsync()).PlaintextToken,
+            claimant);
+        Assert.True(again.IsSuccessStatusCode, await again.Content.ReadAsStringAsync());
+        Assert.Equal(
+            CompanyCommissionClearanceState.Pending,
+            (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.Gates.Identity.State);
+    }
+
     [Fact]
     public async Task CreateDraftRefusesToReplaceAssignedPlainCompanyOrder()
     {
@@ -872,16 +976,36 @@ public sealed class CompanyMemberCommissionContractTests
             {
                 Assert.True(confirmed.IsSuccessStatusCode, await confirmed.Content.ReadAsStringAsync());
             }
-            using var rejected = await PostOwnerCommandAsync(
-                "reject-claim",
-                context => new RejectCompanyCommissionClaimCommand(context, "Contract fixture reset"));
+            using var rejected = await RejectClaimAsync();
             Assert.True(rejected.IsSuccessStatusCode, await rejected.Content.ReadAsStringAsync());
         }
 
-        public Task<HttpResponseMessage> ConfirmIdentityAsync(Guid crafterId, string lodestoneCharacterId) =>
+        public Task<HttpResponseMessage> RejectClaimAsync() =>
+            PostOwnerCommandAsync(
+                "reject-claim",
+                context => new RejectCompanyCommissionClaimCommand(context, "Contract fixture reset"));
+
+        // A stale revision makes the commission commit refuse the confirmation.
+        public Task<HttpResponseMessage> ConfirmIdentityAsync(
+            Guid crafterId,
+            string lodestoneCharacterId,
+            bool staleRevision = false) =>
             PostOwnerCommandAsync(
                 "confirm-identity",
-                context => new ConfirmCompanyCommissionIdentityCommand(context, crafterId, lodestoneCharacterId));
+                context => new ConfirmCompanyCommissionIdentityCommand(
+                    staleRevision
+                        ? context with
+                        {
+                            ExpectedObjectRevision = new CompanyRecordRevision(context.ExpectedObjectRevision.Value - 1)
+                        }
+                        : context,
+                    crafterId,
+                    lodestoneCharacterId));
+
+        public Task<HttpResponseMessage> RevokeApprovalAsync(Guid approvalId) =>
+            CreateClient(Owner.Key).PostAsync(
+                $"/trade/v1/companies/{Company.Id:D}/character-approvals/{approvalId:D}/revoke",
+                null);
 
         public async Task<IssuedCompanyCommissionCapability> IssueCurrentClaimCapabilityAsync()
         {

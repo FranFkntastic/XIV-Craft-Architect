@@ -462,35 +462,78 @@ public static class CompanyCommissionEndpoints
                     return InvalidCommand(exception.Message);
                 }
 
-                // One character has one approved account per company: confirming a
-                // different account as an approved character is refused before anything
-                // is written.
+                // One character has one approved account per company. The approval a
+                // confirmation implies is reserved before the commission commits, so the
+                // approvals table's unique index decides concurrent confirmations: the
+                // loser is refused and commits nothing. A reservation this request made is
+                // released if the commission then does not commit.
+                CompanyCharacterApproval? reservation = null;
                 if (command is ConfirmCompanyCommissionIdentityCommand confirm)
                 {
                     var current = await commissions.LoadOwnerAsync(
                         access,
                         commissionId,
                         cancellationToken);
-                    if (await characterApprovals.FindConfirmationConflictAsync(
-                            access.CompanyId,
-                            current?.Order.CompanyCommission?.ActiveClaim,
-                            confirm.LodestoneCharacterId,
-                            cancellationToken) != null)
+                    var reserved = await characterApprovals.ReserveConfirmationAsync(
+                        current?.Order.CompanyCommission,
+                        confirm,
+                        HostedCompanyCommissionService.CommissionerActorId(access),
+                        cancellationToken);
+                    if (reserved is { Status: CharacterApprovalMutationStatus.Conflict, Approval: { } conflicting })
                     {
-                        return Results.Conflict(new
-                        {
-                            error = CompanyCharacterApprovalService.ApprovedForAnotherAccountCode,
-                            message = CompanyCharacterApprovalService.ApprovedForAnotherAccountMessage
-                        });
+                        return Results.Conflict(await characterApprovals.DescribeConflictAsync(
+                            conflicting,
+                            cancellationToken));
+                    }
+                    if (reserved?.Status == CharacterApprovalMutationStatus.Applied)
+                    {
+                        reservation = reserved.Approval;
                     }
                 }
 
-                var mutation = await commissions.ExecuteCompanyAsync(
-                    access,
-                    command,
-                    cancellationToken);
+                CompanyCommissionMutationResult mutation;
+                try
+                {
+                    mutation = await commissions.ExecuteCompanyAsync(
+                        access,
+                        command,
+                        cancellationToken);
+                }
+                catch (Exception exception) when (reservation != null)
+                {
+                    // A throw does not prove the commission stayed unconfirmed; keep the
+                    // approval only when the stored commission shows this confirmation.
+                    TradeCompanyCommission? after = null;
+                    using (var check = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+                    {
+                        try
+                        {
+                            after = (await commissions.LoadOwnerAsync(access, commissionId, check.Token))
+                                ?.Order.CompanyCommission;
+                        }
+                        catch (Exception)
+                        {
+                            // Unknown outcome: releasing only sends the next claim to review.
+                        }
+                    }
+                    if (!CompanyCharacterApprovalService.IsConfirmedBy(after, reservation))
+                    {
+                        await characterApprovals.ReleaseReservationAsync(
+                            reservation,
+                            commissionId,
+                            $"the command threw {exception.GetType().Name}");
+                    }
+                    throw;
+                }
                 if (!mutation.Success)
                 {
+                    if (reservation != null)
+                    {
+                        await characterApprovals.ReleaseReservationAsync(
+                            reservation,
+                            commissionId,
+                            $"{mutation.Status}: {mutation.ErrorCode ?? "no error code"}");
+                    }
                     return ToCommandError(mutation);
                 }
 
@@ -507,10 +550,8 @@ public static class CompanyCommissionEndpoints
                 var now = timeProvider.GetUtcNow().UtcDateTime;
                 if (command is ConfirmCompanyCommissionIdentityCommand)
                 {
-                    await characterApprovals.RecordConfirmedClaimAsync(
-                        canonical,
-                        committedCancellationToken);
-                    // Bindings still serve other readers; they no longer clear identity.
+                    // The approval was recorded before the commit. Bindings still serve
+                    // other readers; they no longer clear identity.
                     await crafterAccounts.BindConfirmedClaimCrafterAsync(
                         canonical.CompanyId,
                         canonical.ActiveClaim,
