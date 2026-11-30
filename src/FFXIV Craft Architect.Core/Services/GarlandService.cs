@@ -26,8 +26,6 @@ public class GarlandService : IGarlandService
     // Cache for zone names to avoid repeated API calls
     private static readonly ConcurrentDictionary<int, string> _zoneNameCache = new();
     private readonly ConcurrentDictionary<int, Task<GarlandItem?>> _itemCache = new();
-    // Bounds concurrent item fetches to garlandtools.org on cache misses; cache hits never wait on it.
-    private readonly SemaphoreSlim _fetchGate = new(6, 6);
 
     public GarlandService(HttpClient httpClient, ILogger<GarlandService>? logger = null)
     {
@@ -160,25 +158,15 @@ public class GarlandService : IGarlandService
     }
 
     /// <summary>
-    /// One fetch shared by every caller of an item, bounded by <see cref="_fetchGate"/>. A failed
-    /// fetch leaves the cache before its callers see the failure, so the next caller gets a fresh attempt.
+    /// One fetch shared by every caller of an item. It is deliberately not throttled here: a
+    /// service-wide gate queued workspace recipe loads behind Margins fetches that outlive the page.
+    /// A failed fetch leaves the cache before its callers see the failure, so the next caller gets a fresh attempt.
     /// </summary>
     private async Task FetchSharedItemAsync(int itemId, TaskCompletionSource<GarlandItem?> shared)
     {
         try
         {
-            GarlandItem? item;
-            await _fetchGate.WaitAsync();
-            try
-            {
-                item = await FetchItemAsync(itemId, CancellationToken.None);
-            }
-            finally
-            {
-                _fetchGate.Release();
-            }
-
-            shared.SetResult(item);
+            shared.SetResult(await FetchItemAsync(itemId, CancellationToken.None));
         }
         catch (Exception ex)
         {
