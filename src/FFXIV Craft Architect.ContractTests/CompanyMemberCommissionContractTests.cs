@@ -592,6 +592,78 @@ public sealed class CompanyMemberCommissionContractTests
     /// An older client re-sending create-draft for an order the company has already assigned
     /// must not silently turn that in-work record back into an unassigned commission draft.
     /// </summary>
+    // Production regression: a commissioner approved a crafter once, then the discovery
+    // pass and an operator replaced the crafter's binding with "stronger" evidence, and
+    // every later claim silently went back to identity review.
+    [Fact]
+    public async Task CharacterApprovalSurvivesStrongerBindingWrites()
+    {
+        await using var fixture = await MemberCommissionFixture.CreateAsync();
+        var claimant = await fixture.CreateAccountAsync("Approved crafter");
+        var crafterId = await fixture.PutCompanyCrafterAsync(MemberCommissionFixture.ClaimLodestoneId);
+        await fixture.ClaimAndConfirmThenRejectAsync(claimant, crafterId);
+
+        var companyId = new CompanyId(fixture.Company.Id);
+        Assert.Equal(
+            CrafterAccountBindingMutationStatus.Applied,
+            (await fixture.Memberships.BindCrafterAsync(
+                companyId,
+                crafterId,
+                claimant.ProfileId,
+                CrafterAccountBindingEvidence.CommittedDiscordClaim,
+                actorProfileId: null)).Status);
+        await fixture.Memberships.BindCrafterAsync(
+            companyId,
+            crafterId,
+            claimant.ProfileId,
+            CrafterAccountBindingEvidence.OperatorConfirmed,
+            fixture.Owner.ProfileId);
+        Assert.NotEqual(
+            CrafterAccountBindingEvidence.ConfirmedClaimReuse,
+            (await fixture.Memberships.LoadCrafterBindingsAsync(companyId))
+                .Single(item => item.LegacyCrafterId == crafterId).Evidence);
+
+        using var again = await fixture.ClaimPortableAsync(
+            (await fixture.IssueCurrentClaimCapabilityAsync()).PlaintextToken,
+            claimant);
+        Assert.True(again.IsSuccessStatusCode, await again.Content.ReadAsStringAsync());
+        var commission = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!;
+        Assert.Equal(CompanyCommissionClearanceState.Satisfied, commission.Gates.Identity.State);
+        Assert.Equal(crafterId, commission.ActiveClaim!.CrafterId);
+    }
+
+    // Impersonation: anyone can type another person's public Lodestone ID. Such a claim
+    // must be reviewed like a stranger's, never sit on the approved person's crafter
+    // record, and never be confirmable as that character.
+    [Fact]
+    public async Task ClaimNamingAnotherAccountsApprovedCharacterIsReviewedOnItsOwnRecord()
+    {
+        await using var fixture = await MemberCommissionFixture.CreateAsync();
+        var approved = await fixture.CreateAccountAsync("Approved crafter");
+        var other = await fixture.CreateAccountAsync("Other account");
+        var crafterId = await fixture.PutCompanyCrafterAsync(MemberCommissionFixture.ClaimLodestoneId);
+        await fixture.ClaimAndConfirmThenRejectAsync(approved, crafterId);
+
+        using var claimed = await fixture.ClaimPortableAsync(
+            (await fixture.IssueCurrentClaimCapabilityAsync()).PlaintextToken,
+            other);
+        Assert.True(claimed.IsSuccessStatusCode, await claimed.Content.ReadAsStringAsync());
+        var commission = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!;
+        Assert.Equal(CompanyCommissionClearanceState.Pending, commission.Gates.Identity.State);
+        Assert.Null(commission.ActiveClaim!.CrafterId);
+        Assert.NotEqual(crafterId, commission.ActiveClaim.ClaimantCharacterId);
+
+        using var confirm = await fixture.ConfirmIdentityAsync(crafterId, MemberCommissionFixture.ClaimLodestoneId);
+        Assert.Equal(HttpStatusCode.Conflict, confirm.StatusCode);
+        Assert.Contains(
+            CompanyCharacterApprovalService.ApprovedForAnotherAccountCode,
+            await confirm.Content.ReadAsStringAsync(),
+            StringComparison.Ordinal);
+        Assert.Equal(
+            CompanyCommissionClearanceState.Pending,
+            (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.Gates.Identity.State);
+    }
+
     [Fact]
     public async Task CreateDraftRefusesToReplaceAssignedPlainCompanyOrder()
     {
@@ -758,6 +830,93 @@ public sealed class CompanyMemberCommissionContractTests
             return client.PostAsync(
                 $"/trade/v1/companies/{Company.Id:D}/commissions/{Order.Id:D}/claim",
                 null);
+        }
+
+        public const string ClaimLodestoneId = "12345678";
+
+        public async Task<Guid> PutCompanyCrafterAsync(string lodestoneCharacterId)
+        {
+            var crafter = new TradeCrafterProfile
+            {
+                Id = Guid.NewGuid(),
+                CompanyProfileId = Company.Id,
+                DisplayName = "Company crafter record",
+                WorldName = "Siren",
+                LodestoneCharacterId = lodestoneCharacterId
+            };
+            var put = await Profiles.PutObjectAsync(
+                Owner.ProfileId.ToString("D"),
+                ProfileSyncCollections.TradeCrafters,
+                crafter.Id.ToString("D"),
+                JsonSerializer.Serialize(crafter, JsonOptions),
+                expectedRevision: 0,
+                ct: CancellationToken.None);
+            Assert.True(put.Success);
+            return crafter.Id;
+        }
+
+        // A first claim the commissioner confirms as the crafter, then rejects so the
+        // commission can be claimed again.
+        public async Task ClaimAndConfirmThenRejectAsync(Account claimant, Guid crafterId)
+        {
+            using (var claimed = await ClaimPortableAsync(
+                       (await IssueCurrentClaimCapabilityAsync()).PlaintextToken,
+                       claimant))
+            {
+                Assert.True(claimed.IsSuccessStatusCode, await claimed.Content.ReadAsStringAsync());
+            }
+            Assert.Equal(
+                CompanyCommissionClearanceState.Pending,
+                (await LoadCanonicalOrderAsync()).CompanyCommission!.Gates.Identity.State);
+            using (var confirmed = await ConfirmIdentityAsync(crafterId, ClaimLodestoneId))
+            {
+                Assert.True(confirmed.IsSuccessStatusCode, await confirmed.Content.ReadAsStringAsync());
+            }
+            using var rejected = await PostOwnerCommandAsync(
+                "reject-claim",
+                context => new RejectCompanyCommissionClaimCommand(context, "Contract fixture reset"));
+            Assert.True(rejected.IsSuccessStatusCode, await rejected.Content.ReadAsStringAsync());
+        }
+
+        public Task<HttpResponseMessage> ConfirmIdentityAsync(Guid crafterId, string lodestoneCharacterId) =>
+            PostOwnerCommandAsync(
+                "confirm-identity",
+                context => new ConfirmCompanyCommissionIdentityCommand(context, crafterId, lodestoneCharacterId));
+
+        public async Task<IssuedCompanyCommissionCapability> IssueCurrentClaimCapabilityAsync()
+        {
+            var order = await LoadCanonicalOrderAsync();
+            return await Capabilities.IssueAsync(
+                new CompanyId(Company.Id),
+                Order.Id,
+                Order.CommissionPublication!.PublicId,
+                CompanyCommissionCapabilityKind.Claim,
+                grantId: null,
+                order.CompanyCommission!.ActiveClaimCapabilityRevision,
+                DateTime.UtcNow,
+                CancellationToken.None);
+        }
+
+        private async Task<HttpResponseMessage> PostOwnerCommandAsync(
+            string route,
+            Func<CompanyCommissionCommandContext, ICompanyCommissionCompanyCommand> build)
+        {
+            var access = await Companies.ResolveMembershipAccessAsync(
+                Owner.ProfileId,
+                new CompanyId(Company.Id),
+                CancellationToken.None);
+            var snapshot = await Commissions.LoadOwnerAsync(access!, Order.Id, CancellationToken.None);
+            var command = build(new CompanyCommissionCommandContext(
+                new CompanyId(Company.Id),
+                Order.Id,
+                snapshot!.Envelope.RecordRevision,
+                snapshot.CompanyRevision,
+                Guid.NewGuid(),
+                CompanyCommissionProtocol.Version1));
+            var client = CreateClient(Owner.Key);
+            return await client.PostAsJsonAsync(
+                $"/trade/v1/companies/{Company.Id:D}/commissions/{Order.Id:D}/commands/{route}",
+                (object)command);
         }
 
         public Task<IssuedCompanyCommissionCapability> IssueClaimCapabilityAsync() =>

@@ -2132,6 +2132,7 @@ public sealed partial class SqliteMembershipStore(
                 "INTEGER NULL",
                 cancellationToken);
             await WidenCrafterBindingEvidenceAsync(connection, cancellationToken);
+            await EnsureCharacterApprovalSchemaAsync(connection, cancellationToken);
             foreach (var column in new[]
                      {
                          "discord_delivery_state",

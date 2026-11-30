@@ -128,6 +128,7 @@ public sealed class CompanyCrafterConsolidationService(
 
             var bindings = (await memberships.LoadCrafterBindingsAsync(companyId, cancellationToken))
                 .ToDictionary(item => item.LegacyCrafterId, item => item.AccountProfileId);
+            var approvals = await memberships.LoadActiveCharacterApprovalsAsync(companyId, cancellationToken);
             foreach (var group in groups)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -137,10 +138,15 @@ public sealed class CompanyCrafterConsolidationService(
                     .ToArray();
                 var bound = members.Where(item => bindings.ContainsKey(item.Crafter.Id)).ToArray();
                 var accounts = bound.Select(item => bindings[item.Crafter.Id]).Distinct().ToArray();
-                if (accounts.Length > 1)
+                // The character's approved account counts as an owner too, so a merge never
+                // moves an approval onto a crafter bound to someone else.
+                var approvedAccounts = approvals
+                    .Where(item => string.Equals(item.LodestoneCharacterId, group.Key, StringComparison.Ordinal))
+                    .Select(item => item.AccountProfileId);
+                if (accounts.Concat(approvedAccounts).Distinct().Count() > 1)
                 {
                     logger.LogWarning(
-                        "Crafter consolidation skipped company {CompanyId} Lodestone {LodestoneCharacterId}: crafters {CrafterIds} are bound to different accounts.",
+                        "Crafter consolidation skipped company {CompanyId} Lodestone {LodestoneCharacterId}: crafters {CrafterIds} are bound or approved to different accounts.",
                         companyId.Value,
                         group.Key,
                         string.Join(",", members.Select(item => item.Crafter.Id)));
