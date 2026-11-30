@@ -20,7 +20,8 @@ public sealed record CrafterReferenceRepointResult(
     int BindingEventsRepointed,
     int SuppressionsMoved,
     int SuppressionsDropped,
-    int InvitationsRepointed);
+    int InvitationsRepointed,
+    int ApprovalsRepointed);
 
 // Crafter consolidation: one person, one crafter per company.
 public sealed partial class SqliteMembershipStore
@@ -101,6 +102,10 @@ public sealed partial class SqliteMembershipStore
             "DELETE FROM company_crafter_account_binding_suppressions WHERE company_id = $companyId AND legacy_crafter_id = $loser;");
         var invitationsRepointed = await ExecuteAsync(
             "UPDATE company_membership_invitations SET legacy_crafter_id = $survivor WHERE company_id = $companyId AND legacy_crafter_id = $loser;");
+        // Approvals name an account and a character; only the crafter record they point
+        // at follows the merge.
+        var approvalsRepointed = await ExecuteAsync(
+            "UPDATE company_character_approvals SET crafter_id = $survivor WHERE company_id = $companyId AND crafter_id = $loser;");
 
         await using (var command = connection.CreateCommand())
         {
@@ -133,7 +138,8 @@ public sealed partial class SqliteMembershipStore
             eventsRepointed,
             suppressionsMoved,
             suppressionsDropped,
-            invitationsRepointed);
+            invitationsRepointed,
+            approvalsRepointed);
 
         void AddMergeParameters(SqliteCommand command)
         {

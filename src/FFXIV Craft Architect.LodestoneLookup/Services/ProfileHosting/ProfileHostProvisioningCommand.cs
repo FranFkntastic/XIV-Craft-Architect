@@ -11,7 +11,8 @@ public enum ProfileHostProvisioningAction
     ExportProfile,
     ConsolidateCrafters,
     RetireCompanies,
-    RebuildClaimLookup
+    RebuildClaimLookup,
+    BackfillCharacterApprovals
 }
 
 public sealed record ProfileHostProvisioningCommand(
@@ -89,6 +90,16 @@ public sealed record ProfileHostProvisioningCommand(
                     CompanyIds: args.Skip(2).Where(arg => arg != "--dry-run").ToArray()),
             "retire-company" => throw new InvalidOperationException(
                 "Usage: profile-host retire-company <company-id> [<company-id>...] [--dry-run]"),
+            // Dry run unless --apply is given: approvals are permanent once written.
+            "backfill-character-approvals" when args.Length == 2 ||
+                                                args.Length == 3 && args[2] == "--apply" =>
+                new ProfileHostProvisioningCommand(
+                    ProfileHostProvisioningAction.BackfillCharacterApprovals,
+                    null,
+                    null,
+                    DryRun: args.Length == 2),
+            "backfill-character-approvals" => throw new InvalidOperationException(
+                "Usage: profile-host backfill-character-approvals [--apply]"),
             "consolidate-crafters" => throw new InvalidOperationException(
                 "Usage: profile-host consolidate-crafters [--dry-run]"),
             _ => null

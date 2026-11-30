@@ -377,6 +377,7 @@ public static class CompanyCommissionEndpoints
                 HostedCompanyCommissionService commissions,
                 SqliteCompanyCommissionCapabilityStore capabilities,
                 LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCharacterApprovalService characterApprovals,
                 TimeProvider timeProvider,
                 CancellationToken cancellationToken) =>
             {
@@ -461,6 +462,29 @@ public static class CompanyCommissionEndpoints
                     return InvalidCommand(exception.Message);
                 }
 
+                // One character has one approved account per company: confirming a
+                // different account as an approved character is refused before anything
+                // is written.
+                if (command is ConfirmCompanyCommissionIdentityCommand confirm)
+                {
+                    var current = await commissions.LoadOwnerAsync(
+                        access,
+                        commissionId,
+                        cancellationToken);
+                    if (await characterApprovals.FindConfirmationConflictAsync(
+                            access.CompanyId,
+                            current?.Order.CompanyCommission?.ActiveClaim,
+                            confirm.LodestoneCharacterId,
+                            cancellationToken) != null)
+                    {
+                        return Results.Conflict(new
+                        {
+                            error = CompanyCharacterApprovalService.ApprovedForAnotherAccountCode,
+                            message = CompanyCharacterApprovalService.ApprovedForAnotherAccountMessage
+                        });
+                    }
+                }
+
                 var mutation = await commissions.ExecuteCompanyAsync(
                     access,
                     command,
@@ -483,6 +507,10 @@ public static class CompanyCommissionEndpoints
                 var now = timeProvider.GetUtcNow().UtcDateTime;
                 if (command is ConfirmCompanyCommissionIdentityCommand)
                 {
+                    await characterApprovals.RecordConfirmedClaimAsync(
+                        canonical,
+                        committedCancellationToken);
+                    // Bindings still serve other readers; they no longer clear identity.
                     await crafterAccounts.BindConfirmedClaimCrafterAsync(
                         canonical.CompanyId,
                         canonical.ActiveClaim,
@@ -1894,6 +1922,11 @@ public static class CompanyCommissionEndpoints
                 "Sign in with Discord to claim this commission."),
             statusCode: StatusCodes.Status401Unauthorized);
 
+    // Decides which crafter record a claim names and whether it skips identity review.
+    // Only a commissioner's active approval of exactly this company, account and
+    // Lodestone character clears identity; crafter bindings only steer which record is
+    // reused so one person keeps one crafter. A character approved for a different
+    // account reuses nothing, so the claim goes to review on a fresh record.
     private static async Task<(Guid? CrafterId, bool Confirmed)> ResolveExactClaimCrafterAsync(
         CompanyId companyId,
         Guid accountProfileId,
@@ -1902,27 +1935,56 @@ public static class CompanyCommissionEndpoints
         SqliteMembershipStore memberships,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(lodestoneCharacterId))
+        var lodestone = SqliteMembershipStore.NormalizeApprovalLodestoneId(lodestoneCharacterId);
+        if (lodestone == null)
         {
             return (null, false);
         }
+        var approval = await memberships.LoadActiveCharacterApprovalAsync(
+            companyId,
+            lodestone,
+            cancellationToken);
+        if (approval != null && approval.AccountProfileId != accountProfileId)
+        {
+            return (null, false);
+        }
+
+        var companyCrafters = await crafters.LoadCompanyCraftersAsync(companyId, cancellationToken);
         var bindings = await memberships.LoadCrafterBindingsAsync(companyId, cancellationToken);
-        var matches = (await crafters.LoadCompanyCraftersAsync(companyId, cancellationToken))
-            .Where(row => string.Equals(row.Crafter.LodestoneCharacterId?.Trim(),
-                lodestoneCharacterId.Trim(), StringComparison.Ordinal))
+        var match = companyCrafters
+            .Where(row => string.Equals(
+                SqliteMembershipStore.NormalizeApprovalLodestoneId(row.Crafter.LodestoneCharacterId),
+                lodestone,
+                StringComparison.Ordinal))
             .Where(row => !bindings.Any(binding => binding.LegacyCrafterId == row.Crafter.Id &&
                 binding.AccountProfileId != accountProfileId))
             .OrderByDescending(row => bindings.Any(binding =>
                 binding.LegacyCrafterId == row.Crafter.Id && binding.AccountProfileId == accountProfileId))
             .ThenBy(row => row.Crafter.CreatedAtUtc)
-            .ThenBy(row => row.Crafter.Id);
-        var match = matches.FirstOrDefault();
-        return match == null
-            ? (null, false)
-            : (match.Crafter.Id, bindings.Any(binding =>
-                binding.LegacyCrafterId == match.Crafter.Id &&
-                binding.AccountProfileId == accountProfileId &&
-                binding.Evidence == CrafterAccountBindingEvidence.ConfirmedClaimReuse));
+            .ThenBy(row => row.Crafter.Id)
+            .FirstOrDefault();
+        if (approval == null)
+        {
+            return (match?.Crafter.Id, false);
+        }
+
+        if (companyCrafters.Any(row => row.Crafter.Id == approval.CrafterId))
+        {
+            return (approval.CrafterId, true);
+        }
+        // The approved record is gone (merged or deleted): the approval follows the live
+        // record for the same character, or the claim is reviewed when there is none.
+        if (match == null)
+        {
+            return (null, false);
+        }
+        await memberships.RepointCharacterApprovalCrafterAsync(
+            companyId,
+            approval.ApprovalId,
+            approval.CrafterId,
+            match.Crafter.Id,
+            cancellationToken);
+        return (match.Crafter.Id, true);
     }
 
     private static IResult ClaimSlotTaken() =>

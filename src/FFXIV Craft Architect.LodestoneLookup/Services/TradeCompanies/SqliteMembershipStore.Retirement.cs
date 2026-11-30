@@ -11,14 +11,16 @@ public sealed record CompanyMembershipFootprint(
     int CrafterBindings,
     int BindingSuppressions,
     int CommissionAttentionRows,
-    bool AlreadyRetired);
+    bool AlreadyRetired,
+    int CharacterApprovals);
 
 public sealed record CompanyMembershipRetirementResult(
     int MembershipsRevoked,
     int InvitationsRevoked,
     int BindingsRemoved,
     int SuppressionsRemoved,
-    int AttentionRowsRemoved);
+    int AttentionRowsRemoved,
+    int ApprovalsRevoked);
 
 // Operator-run retirement of stale company containers.
 public sealed partial class SqliteMembershipStore
@@ -37,7 +39,8 @@ public sealed partial class SqliteMembershipStore
             await CountAsync(connection, "SELECT count(*) FROM company_crafter_account_bindings WHERE company_id = $companyId;", id, cancellationToken),
             await CountAsync(connection, "SELECT count(*) FROM company_crafter_account_binding_suppressions WHERE company_id = $companyId;", id, cancellationToken),
             await CountAsync(connection, "SELECT count(*) FROM membership_commission_attention WHERE company_id = $companyId;", id, cancellationToken),
-            await CountAsync(connection, "SELECT count(*) FROM company_retirement_receipts WHERE company_id = $companyId;", id, cancellationToken) > 0);
+            await CountAsync(connection, "SELECT count(*) FROM company_retirement_receipts WHERE company_id = $companyId;", id, cancellationToken) > 0,
+            await CountAsync(connection, "SELECT count(*) FROM company_character_approvals WHERE company_id = $companyId AND revoked_at_utc IS NULL;", id, cancellationToken));
     }
 
     public async Task<bool> IsCompanyRetiredAsync(
@@ -54,8 +57,8 @@ public sealed partial class SqliteMembershipStore
     }
 
     // Closes every membership-side door into a retired company: memberships are
-    // revoked, open invitations revoked, crafter bindings unbound, and the receipt
-    // recorded. Events are written so the audit trail explains each change.
+    // revoked, open invitations revoked, crafter bindings unbound, character approvals
+    // revoked (kept as history), and the receipt recorded. Events are written so the audit trail explains each change.
     public async Task<CompanyMembershipRetirementResult> RetireCompanyAsync(
         CompanyId companyId,
         Guid actorProfileId,
@@ -188,6 +191,12 @@ public sealed partial class SqliteMembershipStore
             "DELETE FROM company_crafter_account_binding_suppressions WHERE company_id = $companyId;");
         var attentionRemoved = await ExecuteAsync(
             "DELETE FROM membership_commission_attention WHERE company_id = $companyId;");
+        var approvalsRevoked = await ExecuteAsync(
+            """
+            UPDATE company_character_approvals
+            SET revoked_at_utc = $now, revoked_by_actor_id = 'company-retirement:' || $actor
+            WHERE company_id = $companyId AND revoked_at_utc IS NULL;
+            """);
         await ExecuteAsync(
             """
             INSERT INTO company_retirement_receipts (company_id, actor, details_json, retired_at_utc)
@@ -203,7 +212,8 @@ public sealed partial class SqliteMembershipStore
             openInvitations.Count,
             bindingsRemoved,
             suppressionsRemoved,
-            attentionRemoved);
+            attentionRemoved,
+            approvalsRevoked);
 
         async Task<int> ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
         {
