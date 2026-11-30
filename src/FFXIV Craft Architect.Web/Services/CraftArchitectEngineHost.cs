@@ -35,27 +35,136 @@ public sealed class CraftArchitectEngineHost : IAsyncDisposable
         Enum.GetValues<EngineCommandPriority>()
             .Select(_ => new Queue<QueuedCommand>())
             .ToArray();
+    // Operations begun before an engine restart lose their Worker-side lease; this
+    // maps each live operation to the restart epoch it began under.
+    private readonly Dictionary<Guid, long> _operationEngineEpochs = [];
+    private readonly ILogger<CraftArchitectEngineHost> _logger;
     private bool _queuePumpActive;
     private bool _disposed;
+    private long _engineEpoch;
 
     public CraftArchitectEngineHost(
         CraftArchitectEngineCapability capability,
-        IJSRuntime jsRuntime)
+        IJSRuntime jsRuntime,
+        ILogger<CraftArchitectEngineHost> logger)
     {
         _capability = capability ?? throw new ArgumentNullException(nameof(capability));
         ArgumentNullException.ThrowIfNull(jsRuntime);
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _workerTransport = new BrowserEngineWorkerTransport(jsRuntime);
         _workerTransport.MessageReceived += OnWorkerMessageReceived;
+        _workerTransport.EngineEventReceived += OnEngineEventReceived;
         _client = new EngineWorkerClient(
             _workerTransport,
             cancellationTimeout: TimeSpan.FromSeconds(2),
             responseTimeout: BrowserComputationTimeout + TimeSpan.FromSeconds(10),
-            transportTimeout: TimeSpan.FromSeconds(10));
+            transportTimeout: TimeSpan.FromSeconds(10),
+            // Covers the leader's whole startup recovery budget in engine-worker-bootstrap.js
+            // (3 attempts x 45 s startup timeout + 1 s and 4 s backoffs = 140 s), so a slow
+            // retry or the exhaustion handoff finishes before this tab gives up on its own.
+            startupTimeout: TimeSpan.FromSeconds(150));
     }
 
     internal EngineWorkerResultTiming? WorkerResultTiming => _client.LastResultTiming;
 
     public event EventHandler<WorkerSessionShellProjection>? CrossTabSessionProjectionReceived;
+
+    /// <summary>Raised whenever <see cref="Health"/> or <see cref="LastEngineFailure"/> changes.</summary>
+    public event Action? EngineHealthChanged;
+
+    public EngineWorkerHealthStatus Health { get; private set; } = EngineWorkerHealthStatus.Unknown;
+
+    /// <summary>The most recent physical Worker failure seen by this tab, kept for diagnostics.</summary>
+    public EngineWorkerFailure? LastEngineFailure { get; private set; }
+
+    /// <summary>
+    /// Replaces the engine Worker immediately. This bypasses the command queue on
+    /// purpose: it is the escape hatch for a queue stuck behind a wedged Worker.
+    /// </summary>
+    public async Task RestartEngineAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _logger.LogWarning(
+            "Engine restart requested manually (client state {State}, health {Health}).",
+            _client.State,
+            Health);
+        SetHealth(EngineWorkerHealthStatus.Restarting);
+        try
+        {
+            var restartedInPlace = await _workerTransport.RequestEngineRestartAsync(
+                "Restart engine was requested",
+                cancellationToken);
+            if (!restartedInPlace ||
+                _client.State is EngineWorkerLifecycleState.Faulted or EngineWorkerLifecycleState.Stopped)
+            {
+                await _client.ForceTerminateAndRestartAsync(cancellationToken);
+            }
+        }
+        catch
+        {
+            SetHealth(EngineWorkerHealthStatus.Unknown);
+            throw;
+        }
+    }
+
+    public Task<JsonElement?> GetEngineDiagnosticsAsync(
+        CancellationToken cancellationToken = default) =>
+        _workerTransport.GetEngineDiagnosticsAsync(cancellationToken);
+
+    /// <summary>Developer Mode only: makes the next Workers fail startup, or stalls the live one.</summary>
+    public Task InjectEngineFaultAsync(string mode, int count = 1, CancellationToken cancellationToken = default)
+    {
+        _logger.LogWarning("Developer fault injection requested: {Mode} x{Count}.", mode, count);
+        return _workerTransport.InjectEngineFaultAsync(mode, count, cancellationToken);
+    }
+
+    private void OnEngineEventReceived(string kind, EngineWorkerFailure? failure)
+    {
+        if (failure is not null)
+        {
+            Interlocked.Increment(ref _engineEpoch);
+            LastEngineFailure = failure;
+            _logger.LogWarning(
+                "Engine Worker {Kind}: {Code} (cause {Cause}): {Reason} Threshold: {Threshold}. " +
+                "Attempt {Attempt}/{MaxAttempts}, outcome {Outcome}, {PendingCommands} pending command(s).",
+                kind,
+                failure.Code,
+                failure.Cause,
+                (failure.Reason ?? "no reason given").TrimEnd('.') + ".",
+                failure.Threshold,
+                failure.Attempt,
+                failure.MaxAttempts,
+                failure.Outcome,
+                failure.PendingCommands);
+            SetHealth(string.Equals(kind, "failed", StringComparison.Ordinal)
+                ? EngineWorkerHealthStatus.Unavailable
+                : EngineWorkerHealthStatus.Restarting);
+            return;
+        }
+
+        if (string.Equals(kind, "ready", StringComparison.Ordinal))
+        {
+            if (Health is EngineWorkerHealthStatus.Restarting or EngineWorkerHealthStatus.Unavailable)
+            {
+                _logger.LogInformation(
+                    "Engine Worker is ready again after {Code}.",
+                    LastEngineFailure?.Code);
+            }
+            SetHealth(EngineWorkerHealthStatus.Ready);
+        }
+    }
+
+    private void SetHealth(EngineWorkerHealthStatus health)
+    {
+        Health = health;
+        EngineHealthChanged?.Invoke();
+    }
+
+    private Exception CreateEngineFailure(string code, string? message, string? threshold) =>
+        new EngineWorkerUnavailableException(
+            code,
+            message ?? LastEngineFailure?.Message ?? "Calculation engine restarted before the command finished.",
+            threshold ?? LastEngineFailure?.Threshold);
 
     public Task RestartAsync(CancellationToken cancellationToken = default) =>
         EnqueueAsync(
@@ -419,14 +528,45 @@ public sealed class CraftArchitectEngineHost : IAsyncDisposable
         }
         return EnqueueAsync(
             priority,
-            token => SendSessionCommandCoreAsync(
-                commandKind,
-                expectedRevision,
-                payload,
-                token,
-                operationId),
+            async token =>
+            {
+                try
+                {
+                    return await SendSessionCommandCoreAsync(
+                        commandKind,
+                        expectedRevision,
+                        payload,
+                        token,
+                        operationId);
+                }
+                catch (EngineWorkerUnavailableException ex) when (
+                    ex.Code == EngineWorkerFailureCodes.Restarted &&
+                    IsReadOnlySessionCommand(commandKind))
+                {
+                    // Reads change nothing, so the respawned Worker (which restores the
+                    // committed session) can answer them. Mutations are never replayed.
+                    _logger.LogWarning(
+                        "Retrying read-only '{CommandKind}' once after engine restart: {Message}",
+                        commandKind,
+                        ex.Message);
+                    return await SendSessionCommandCoreAsync(
+                        commandKind,
+                        expectedRevision,
+                        payload,
+                        token,
+                        operationId);
+                }
+            },
             cancellationToken);
     }
+
+    private static bool IsReadOnlySessionCommand(string commandKind) =>
+        commandKind is "bootstrap" or "shell" or "export" or
+            WorkerSessionCommandKinds.RecipeProjection or
+            WorkerSessionCommandKinds.AcquisitionProjection or
+            WorkerSessionCommandKinds.MarketProjection or
+            WorkerSessionCommandKinds.ProcurementProjection or
+            WorkerSessionCommandKinds.TradeProjection;
 
     private async Task<WorkerSessionResultEnvelope> SendSessionCommandCoreAsync<TPayload>(
         string commandKind,
@@ -466,17 +606,33 @@ public sealed class CraftArchitectEngineHost : IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
             timeout.Token);
+        var engineEpoch = Interlocked.Read(ref _engineEpoch);
         try
         {
             await _workerTransport.SendAsync(message, linked.Token);
-            return await completion.Task.WaitAsync(linked.Token);
+            var result = await completion.Task.WaitAsync(linked.Token);
+            TrackOperationEngineEpoch(commandKind, operationId, result, engineEpoch);
+            return result;
         }
         catch (OperationCanceledException) when (
             timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
+            _logger.LogWarning(
+                "Worker session command {CommandKind} exceeded its {Timeout} deadline; replacing the engine Worker.",
+                commandKind,
+                BrowserComputationTimeout);
             await _client.ForceTerminateAndRestartAsync(CancellationToken.None);
-            throw new TimeoutException(
-                $"Worker session command '{commandKind}' did not finish before its deadline.");
+            throw new EngineWorkerUnavailableException(
+                EngineWorkerFailureCodes.Restarted,
+                $"Calculation engine restarted: '{commandKind}' did not finish within " +
+                $"{BrowserComputationTimeout.TotalMinutes:N0} minutes [command deadline].",
+                "command deadline");
+        }
+        catch (EngineWorkerUnavailableException)
+        {
+            // The supervising leader already replaced the Worker; replacing it
+            // again here would only restart the recovered one.
+            throw;
         }
         catch when (
             string.Equals(commandKind, "replace", StringComparison.Ordinal) ||
@@ -496,6 +652,47 @@ public sealed class CraftArchitectEngineHost : IAsyncDisposable
                 _pendingSessionCommands.Remove(commandId);
             }
         }
+    }
+
+    private void TrackOperationEngineEpoch(
+        string commandKind,
+        Guid? operationId,
+        WorkerSessionResultEnvelope result,
+        long epochAtSend)
+    {
+        if (operationId is not { } id)
+        {
+            return;
+        }
+
+        lock (_sessionSync)
+        {
+            if (string.Equals(commandKind, WorkerSessionCommandKinds.OperationBegin, StringComparison.Ordinal))
+            {
+                if (result.Accepted)
+                {
+                    _operationEngineEpochs[id] = epochAtSend;
+                }
+                return;
+            }
+            if (commandKind is WorkerSessionCommandKinds.OperationComplete or WorkerSessionCommandKinds.OperationAbort)
+            {
+                _operationEngineEpochs.Remove(id);
+                return;
+            }
+            if (result.Accepted ||
+                result.RejectionCode is not ("operation-required" or "operation-superseded") ||
+                !_operationEngineEpochs.TryGetValue(id, out var beganUnder) ||
+                beganUnder == Interlocked.Read(ref _engineEpoch))
+            {
+                return;
+            }
+            _operationEngineEpochs.Remove(id);
+        }
+
+        // The fresh Worker never saw this operation. Name the restart instead of
+        // reporting that the work "no longer owns the plan".
+        throw CreateEngineFailure(EngineWorkerFailureCodes.Restarted, null, null);
     }
 
     private void OnWorkerMessageReceived(object? sender, EngineWorkerMessage message)
@@ -538,6 +735,21 @@ public sealed class CraftArchitectEngineHost : IAsyncDisposable
             {
                 var detail = message.Payload?.GetProperty("message").GetString()
                     ?? "The Worker rejected the session command.";
+                var code = message.Payload is { } payload &&
+                    payload.TryGetProperty("code", out var codeJson) &&
+                    codeJson.ValueKind == JsonValueKind.String
+                        ? codeJson.GetString()
+                        : null;
+                if (EngineWorkerFailureCodes.IsEngineFailure(code))
+                {
+                    var threshold = message.Payload is { } failurePayload &&
+                        failurePayload.TryGetProperty("threshold", out var thresholdJson) &&
+                        thresholdJson.ValueKind == JsonValueKind.String
+                            ? thresholdJson.GetString()
+                            : null;
+                    completion.TrySetException(CreateEngineFailure(code!, detail, threshold));
+                    return;
+                }
                 completion.TrySetException(new InvalidOperationException(detail));
                 return;
             }
@@ -677,6 +889,7 @@ public sealed class CraftArchitectEngineHost : IAsyncDisposable
         }
 
         _workerTransport.MessageReceived -= OnWorkerMessageReceived;
+        _workerTransport.EngineEventReceived -= OnEngineEventReceived;
         await _client.DisposeAsync();
     }
 

@@ -176,6 +176,18 @@ public sealed class WorkerSessionCoordinator : IAsyncDisposable
             {
                 _projections.TryPublish(result);
             }
+            else if (string.Equals(
+                         result.RejectionCode,
+                         "operation-superseded",
+                         StringComparison.Ordinal) &&
+                     result.Projection.ValueKind == JsonValueKind.Object &&
+                     result.Projection.Deserialize<WorkerSessionShellProjection>(
+                         EngineJsonSerializerOptions.CreateWire()) is { } shell)
+            {
+                // The Worker no longer runs this operation (another owner took over, or a
+                // restarted Worker never saw it): show its real state, not our stale one.
+                _projections.TryPublishCrossTabShell(shell);
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

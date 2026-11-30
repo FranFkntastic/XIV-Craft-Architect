@@ -6,6 +6,7 @@
 @using FFXIV_Craft_Architect.Web.Services.ProfileHosting
 @using System.Globalization
 @using System.Text.Json
+@implements IDisposable
 @inject AppState AppState
 @inject ISettingsService Settings
 @inject IndexedDbService IndexedDb
@@ -21,6 +22,7 @@
 @inject BrowserFileExportService BrowserFileExportService
 @inject WorkerSessionCoordinator WorkerSession
 @inject WorkerProjectionStore WorkerProjections
+@inject CraftArchitectEngineHost EngineHost
 @inject PlanLifecycleWorkflowService PlanLifecycle
 @inject IMarketCacheService MarketCache
 @inject GitHubIssueReportService GitHubIssueReportService
@@ -753,9 +755,20 @@
                     <section class="diagnostics-card">
                         <div class="diagnostics-card-heading">
                             <div class="diagnostics-card-title">Engine Worker</div>
-                            <span class="diagnostics-status is-good">Authoritative</span>
+                            <span class="diagnostics-status @EngineHealthClass">@EngineHealthLabel</span>
                         </div>
                         <div class="diagnostics-message">The Worker owns the active plan and every accepted analysis revision.</div>
+                        @if (EngineHost.LastEngineFailure is { } engineFailure)
+                        {
+                            <div class="diagnostics-row">
+                                <span>Last engine failure</span>
+                                <strong title="@engineFailure.Message">@engineFailure.Code · @engineFailure.OccurredAtUtc.ToLocalTime().ToString("g")</strong>
+                            </div>
+                            <div class="diagnostics-row">
+                                <span>Threshold</span>
+                                <strong>@(engineFailure.Threshold ?? "—")</strong>
+                            </div>
+                        }
                         <div class="diagnostics-row">
                             <span>Plan nodes</span>
                             <strong>@WorkerProjections.Shell.PlanNodeCount.ToString("N0")</strong>
@@ -1212,8 +1225,14 @@
     private readonly Dictionary<string, string> _lastDataCenterByRegion =
         new(StringComparer.OrdinalIgnoreCase);
     
+    // Diagnostics read EngineHost health directly; re-render when it changes while open.
+    private void OnEngineHealthChanged() => _ = InvokeAsync(StateHasChanged);
+
+    public void Dispose() => EngineHost.EngineHealthChanged -= OnEngineHealthChanged;
+
     protected override async Task OnInitializedAsync()
     {
+        EngineHost.EngineHealthChanged += OnEngineHealthChanged;
         _activePanel = InitialSection;
         _startWorkspace = await Settings.GetAsync(
             FFXIV_Craft_Architect.Web.Services.TradeCompany.TradeWorkspaceAccessService.StartWorkspaceKey,
@@ -2483,6 +2502,7 @@
             var acquisition = await WorkerSession.GetAcquisitionProjectionAsync("All");
             var market = await WorkerSession.GetMarketProjectionAsync();
             var procurement = await WorkerSession.GetProcurementProjectionAsync();
+            var engineSupervisor = await EngineHost.GetEngineDiagnosticsAsync();
             var bundle = new
             {
                 schemaVersion = 2,
@@ -2496,6 +2516,12 @@
                     dirty = WebBuildInfo.IsDirty
                 },
                 revision = WorkerProjections.Shell.Revision,
+                engine = new
+                {
+                    health = EngineHost.Health.ToString(),
+                    lastFailure = EngineHost.LastEngineFailure,
+                    supervisor = engineSupervisor
+                },
                 shell = WorkerProjections.Shell,
                 storedPlan,
                 recipe,
@@ -2631,6 +2657,20 @@
             _prepareDiagnosticAttachment,
             _prepareDiagnosticAttachment ? _diagnosticSnapshotFileName : null));
     }
+
+    private string EngineHealthLabel => EngineHost.Health switch
+    {
+        EngineWorkerHealthStatus.Restarting => "Restarting",
+        EngineWorkerHealthStatus.Unavailable => "Unavailable",
+        _ => "Authoritative"
+    };
+
+    private string EngineHealthClass => EngineHost.Health switch
+    {
+        EngineWorkerHealthStatus.Restarting => "is-running",
+        EngineWorkerHealthStatus.Unavailable => "is-bad",
+        _ => "is-good"
+    };
 
     private string FormatWorkerScope()
     {
