@@ -189,16 +189,6 @@ public sealed partial class CompanyHubClient(
         await EnsureHubSuccessAsync(response, cancellationToken);
     }
 
-    public async Task ClaimAsync(string companyId, string commissionId, CancellationToken cancellationToken = default)
-    {
-        using var response = await SendAsync(
-            HttpMethod.Post,
-            $"trade/v1/companies/{Uri.EscapeDataString(companyId)}/commissions/{Uri.EscapeDataString(commissionId)}/claim",
-            null,
-            cancellationToken);
-        response.EnsureSuccessStatusCode();
-    }
-
     public async Task UpdateThemeAsync(
         string companyId,
         long expectedProfileRevision,
@@ -568,33 +558,6 @@ public sealed partial class CompanyHubClient(
                    JsonOptions,
                    cancellationToken)
                ?? [];
-    }
-
-    public async Task ConnectLegacyCrafterAsync(
-        string companyId,
-        Guid legacyCrafterId,
-        Guid accountProfileId,
-        CancellationToken cancellationToken = default)
-    {
-        using var response = await SendAsync(
-            HttpMethod.Put,
-            $"trade/v1/companies/{Uri.EscapeDataString(companyId)}/legacy-crafter-bindings/{legacyCrafterId:D}",
-            new { AccountProfileId = accountProfileId },
-            cancellationToken);
-        response.EnsureSuccessStatusCode();
-    }
-
-    public async Task DisconnectLegacyCrafterAsync(
-        string companyId,
-        Guid legacyCrafterId,
-        CancellationToken cancellationToken = default)
-    {
-        using var response = await SendAsync(
-            HttpMethod.Delete,
-            $"trade/v1/companies/{Uri.EscapeDataString(companyId)}/legacy-crafter-bindings/{legacyCrafterId:D}",
-            null,
-            cancellationToken);
-        response.EnsureSuccessStatusCode();
     }
 
     private async Task<IReadOnlyList<T>> GetListAsync<T>(string path, CancellationToken cancellationToken)

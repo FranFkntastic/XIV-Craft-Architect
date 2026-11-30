@@ -126,8 +126,8 @@ public sealed partial class CompanyHubService
     /// commissions it may take, its company relationships, and updates for it. Claims are
     /// located through the account→claims lookup and the account's relationships, but
     /// each is listed only when the canonical claim is owned by this account (K1/K2).
-    /// Freelancers see a company's open commissions only when bound to a crafter there
-    /// and the company allows it (K3).
+    /// Freelancers see a company's open commissions only when the company has approved one
+    /// of the account's characters and the company allows it (K3).
     /// </summary>
     public async Task<CrafterHubResponse> LoadCrafterHubAsync(
         MembershipAccount account,
@@ -143,6 +143,13 @@ public sealed partial class CompanyHubService
                 account.ProfileId,
                 cancellationToken))
             .Select(binding => binding.CompanyId.Value)
+            .ToHashSet();
+        // An account with an active character approval in a company is that company's
+        // freelancer. Crafter bindings remain only to find legacy claims the account owns.
+        var approvedCompanies = (await memberships.LoadActiveCharacterApprovalsForAccountAsync(
+                account.ProfileId,
+                cancellationToken))
+            .Select(approval => approval.CompanyId.Value)
             .ToHashSet();
         var projectedCompanies = (await memberships.LoadAccountCommissionClaimsAsync(
                 account.ProfileId,
@@ -179,10 +186,11 @@ public sealed partial class CompanyHubService
             var isHost = company.HostProfileId == account.ProfileId;
             current.TryGetValue(companyGuid, out var membership);
             var bound = boundCompanies.Contains(companyGuid);
+            var approved = approvedCompanies.Contains(companyGuid);
             var projected = projectedCompanies.Contains(companyGuid) ||
                 contactCompanies.Contains(companyGuid);
             invitations.TryGetValue(companyGuid, out var invitation);
-            if (!isHost && membership == null && !bound && !projected && invitation == null)
+            if (!isHost && membership == null && !bound && !approved && !projected && invitation == null)
             {
                 continue;
             }
@@ -206,7 +214,7 @@ public sealed partial class CompanyHubService
             canOperate |= role is "owner" or "operator";
             var isMember = role != null;
 
-            var orders = isMember || bound || projected
+            var orders = isMember || bound || approved || projected
                 ? await LoadOrdersAsync(company, cancellationToken)
                 : [];
             var ownsAny = false;
@@ -264,8 +272,8 @@ public sealed partial class CompanyHubService
                 companyId,
                 account.ProfileId,
                 cancellationToken);
-            var isFreelancer = !isMember && !closed && (bound || ownsAny);
-            if (isMember || (isFreelancer && bound && company.Profile.FreelancerOpenCommissions))
+            var isFreelancer = !isMember && !closed && (approved || ownsAny);
+            if (isMember || (isFreelancer && approved && company.Profile.FreelancerOpenCommissions))
             {
                 foreach (var order in orders.Where(IsOpen))
                 {
@@ -350,7 +358,7 @@ public sealed partial class CompanyHubService
     /// <summary>
     /// D8/K3: whether the account may claim this company's open commissions straight from
     /// the hub. Members (and the hosting owner) always may. A freelancer may only while
-    /// bound to a crafter in the company, the company lets freelancers see its open
+    /// the company approves one of the account's characters, the company lets freelancers see its open
     /// commissions, and the membership was not denied or revoked. Mirrors exactly who the
     /// hub lists open commissions to, and is evaluated again on every claim attempt.
     /// </summary>
@@ -383,10 +391,10 @@ public sealed partial class CompanyHubService
         {
             return false;
         }
-        return (await memberships.LoadCrafterBindingsForAccountAsync(
+        return (await memberships.LoadActiveCharacterApprovalsForAccountAsync(
                 account.ProfileId,
                 cancellationToken))
-            .Any(binding => binding.CompanyId == companyId);
+            .Any(approval => approval.CompanyId == companyId);
     }
 
     // K6: finished work stays as "Awaiting payment" until the company settles it, then

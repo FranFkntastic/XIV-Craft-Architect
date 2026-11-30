@@ -201,8 +201,9 @@ public sealed class CompanyMemberCommissionContractTests
             commandId: commandId,
             expectedProjectionRevision: initial.ProjectionRevision,
             participantCredential: participantCredential,
-            provisionalCrafterId: Guid.NewGuid(),
-            submittedAtUtc: submittedAtUtc);
+            provisionalCrafterId: provisionalCrafterId,
+            submittedAtUtc: submittedAtUtc,
+            lodestoneCharacterId: "87654321");
         var canonical = await fixture.LoadCanonicalOrderAsync();
         var accepted = canonical.CompanyCommission!.Activity
             .Where(item => item.Kind == CompanyCommissionActivityKind.ClaimAccepted)
@@ -333,11 +334,11 @@ public sealed class CompanyMemberCommissionContractTests
             responses,
             item => item.StatusCode == HttpStatusCode.Conflict);
         var error = await refused.Content.ReadFromJsonAsync<MembershipErrorResponse>();
-        var persistedCrafterId = await fixture.LoadActiveCrafterIdAsync();
+        var claim = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.ActiveClaim!;
 
         Assert.NotNull(accepted);
         Assert.Equal("claim_slot_taken", error!.Error);
-        Assert.Contains(persistedCrafterId, new[] { first.ProfileId, second.ProfileId });
+        Assert.Contains(claim.AccountEvidence!.ProfileId, new[] { first.ProfileId, second.ProfileId });
 
         async Task<HttpResponseMessage> ClaimAfterBarrierAsync(Account account)
         {
@@ -768,6 +769,113 @@ public sealed class CompanyMemberCommissionContractTests
             (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.Gates.Identity.State);
     }
 
+    // The member route used to clear every claim by treating the account's profile ID as
+    // a crafter ID. A member route that skips the approval check silently clears anyone in
+    // the company as any character; one that wrongly pends approved characters makes every
+    // member claim wait on review again. Both look like a normal claim from the outside.
+    [Fact]
+    public async Task MemberClaimClearsOnlyAnApprovedCharacter()
+    {
+        await using var fixture = await MemberCommissionFixture.CreateAsync();
+        var member = await fixture.AddActiveMemberAsync("Member crafter");
+
+        using (var noCharacter = await fixture.ClaimAsync(member, lodestoneCharacterId: null))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, noCharacter.StatusCode);
+            Assert.Equal(
+                "claimant_character_required",
+                (await noCharacter.Content.ReadFromJsonAsync<MembershipErrorResponse>())!.Error);
+        }
+        Assert.False((await fixture.LoadPublicBriefAsync())!.IsClaimed);
+
+        using (var unapproved = await fixture.ClaimAsync(member))
+        {
+            Assert.True(unapproved.IsSuccessStatusCode, await unapproved.Content.ReadAsStringAsync());
+        }
+        var pending = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!;
+        Assert.Equal(CompanyCommissionClearanceState.Pending, pending.Gates.Identity.State);
+        Assert.Null(pending.ActiveClaim!.CrafterId);
+        Assert.NotEqual(member.ProfileId, pending.ActiveClaim.ClaimantCharacterId);
+
+        using (var confirmed = await fixture.ConfirmIdentityAsync(Guid.Empty, MemberCommissionFixture.ClaimLodestoneId))
+        {
+            Assert.True(confirmed.IsSuccessStatusCode, await confirmed.Content.ReadAsStringAsync());
+        }
+        using (var rejected = await fixture.RejectClaimAsync())
+        {
+            Assert.True(rejected.IsSuccessStatusCode, await rejected.Content.ReadAsStringAsync());
+        }
+        var approval = await fixture.Memberships.LoadActiveCharacterApprovalAsync(
+            new CompanyId(fixture.Company.Id),
+            member.ProfileId,
+            MemberCommissionFixture.ClaimLodestoneId);
+
+        using (var approved = await fixture.ClaimAsync(member))
+        {
+            Assert.True(approved.IsSuccessStatusCode, await approved.Content.ReadAsStringAsync());
+        }
+        var cleared = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!;
+        Assert.Equal(CompanyCommissionClearanceState.Satisfied, cleared.Gates.Identity.State);
+        Assert.Equal(approval!.CrafterId, cleared.ActiveClaim!.CrafterId);
+        Assert.NotEqual(member.ProfileId, cleared.ActiveClaim.CrafterId);
+    }
+
+    // The host, not the browser, owns the crafter record a confirmation points at. If a
+    // confirmation trusts a browser-supplied ID or re-creates on every approval, the roster
+    // grows duplicate crafters for one character, which splits their history and pay and
+    // is tedious to untangle by hand.
+    [Fact]
+    public async Task ConfirmationOwnsExactlyOneCrafterPerCharacter()
+    {
+        await using var fixture = await MemberCommissionFixture.CreateAsync();
+        var claimant = await fixture.CreateAccountAsync("Returning crafter");
+
+        using (var claimed = await fixture.ClaimPortableAsync(
+                   (await fixture.IssueCurrentClaimCapabilityAsync()).PlaintextToken,
+                   claimant))
+        {
+            Assert.True(claimed.IsSuccessStatusCode, await claimed.Content.ReadAsStringAsync());
+        }
+        using (var confirmed = await fixture.ConfirmIdentityAsync(Guid.Empty, MemberCommissionFixture.ClaimLodestoneId))
+        {
+            Assert.True(confirmed.IsSuccessStatusCode, await confirmed.Content.ReadAsStringAsync());
+        }
+        var created = Assert.Single(await fixture.LoadCraftersAsync(MemberCommissionFixture.ClaimLodestoneId));
+        Assert.Equal(created.Id, (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.ActiveClaim!.CrafterId);
+
+        using (var rejected = await fixture.RejectClaimAsync())
+        {
+            Assert.True(rejected.IsSuccessStatusCode, await rejected.Content.ReadAsStringAsync());
+        }
+        var approval = await fixture.Memberships.LoadActiveCharacterApprovalAsync(
+            new CompanyId(fixture.Company.Id),
+            claimant.ProfileId,
+            MemberCommissionFixture.ClaimLodestoneId);
+        using (var revoked = await fixture.RevokeApprovalAsync(approval!.ApprovalId))
+        {
+            Assert.True(revoked.IsSuccessStatusCode, await revoked.Content.ReadAsStringAsync());
+        }
+        using (var again = await fixture.ClaimPortableAsync(
+                   (await fixture.IssueCurrentClaimCapabilityAsync()).PlaintextToken,
+                   claimant))
+        {
+            Assert.True(again.IsSuccessStatusCode, await again.Content.ReadAsStringAsync());
+        }
+        Assert.Equal(
+            CompanyCommissionClearanceState.Pending,
+            (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!.Gates.Identity.State);
+        // An old browser still sends its own crafter ID; the host ignores it.
+        using (var reconfirmed = await fixture.ConfirmIdentityAsync(Guid.NewGuid(), MemberCommissionFixture.ClaimLodestoneId))
+        {
+            Assert.True(reconfirmed.IsSuccessStatusCode, await reconfirmed.Content.ReadAsStringAsync());
+        }
+
+        var commission = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!;
+        Assert.Equal(CompanyCommissionClearanceState.Satisfied, commission.Gates.Identity.State);
+        Assert.Equal(created.Id, commission.ActiveClaim!.CrafterId);
+        Assert.Equal(created.Id, Assert.Single(await fixture.LoadCraftersAsync(MemberCommissionFixture.ClaimLodestoneId)).Id);
+    }
+
     [Fact]
     public async Task CreateDraftRefusesToReplaceAssignedPlainCompanyOrder()
     {
@@ -928,12 +1036,26 @@ public sealed class CompanyMemberCommissionContractTests
             requested.EnsureSuccessStatusCode();
         }
 
-        public Task<HttpResponseMessage> ClaimAsync(Account account)
+        public Task<HttpResponseMessage> ClaimAsync(
+            Account account,
+            string? lodestoneCharacterId = ClaimLodestoneId)
         {
             var client = CreateClient(account.Key);
-            return client.PostAsync(
-                $"/trade/v1/companies/{Company.Id:D}/commissions/{Order.Id:D}/claim",
-                null);
+            var route = $"/trade/v1/companies/{Company.Id:D}/commissions/{Order.Id:D}/claim";
+            return lodestoneCharacterId == null
+                ? client.PostAsync(route, null)
+                : client.PostAsJsonAsync(
+                    route,
+                    new
+                    {
+                        claimantCharacter = new CompanyCommissionClaimantCharacter(
+                            Guid.Empty,
+                            "Wei Ning",
+                            "Siren",
+                            lodestoneCharacterId,
+                            $"https://na.finalfantasyxiv.com/lodestone/character/{lodestoneCharacterId}/",
+                            DateTime.UtcNow)
+                    });
         }
 
         public const string ClaimLodestoneId = "12345678";
@@ -1062,7 +1184,8 @@ public sealed class CompanyMemberCommissionContractTests
             long? expectedProjectionRevision = null,
             string? participantCredential = null,
             Guid? provisionalCrafterId = null,
-            DateTime? submittedAtUtc = null)
+            DateTime? submittedAtUtc = null,
+            string lodestoneCharacterId = ClaimLodestoneId)
         {
             var client = application.CreateClient();
             var projection = await LoadPublicBriefAsync();
@@ -1089,8 +1212,8 @@ public sealed class CompanyMemberCommissionContractTests
                             provisionalCrafterId ?? Guid.NewGuid(),
                             "Wei Ning",
                             "Siren",
-                            "12345678",
-                            "https://na.finalfantasyxiv.com/lodestone/character/12345678/",
+                            lodestoneCharacterId,
+                            $"https://na.finalfantasyxiv.com/lodestone/character/{lodestoneCharacterId}/",
                             submittedAtUtc ?? DateTime.UtcNow),
                         existingCrafterId = (Guid?)null,
                         newParticipantCredential = participantCredential ?? new string('p', 43)
@@ -1194,11 +1317,14 @@ public sealed class CompanyMemberCommissionContractTests
             return issued.PlaintextToken;
         }
 
-        public async Task<Guid> LoadActiveCrafterIdAsync()
-        {
-            var order = await LoadCanonicalOrderAsync();
-            return order.CompanyCommission!.ActiveClaim!.CrafterId!.Value;
-        }
+        public async Task<IReadOnlyList<TradeCrafterProfile>> LoadCraftersAsync(string lodestoneCharacterId) =>
+            (await new CompanyHostProfileResolver(Profiles).LoadCraftersAsync(
+                Owner.ProfileId.ToString("D"),
+                new CompanyId(Company.Id),
+                CancellationToken.None))
+            .Select(row => row.Crafter)
+            .Where(crafter => crafter.LodestoneCharacterId == lodestoneCharacterId)
+            .ToArray();
 
         public async Task<Guid> ConvertClaimToLegacyCrafterAsync(
             bool removeAccountEvidence = false)

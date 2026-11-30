@@ -355,7 +355,13 @@ public sealed partial class CompanyHubService(
         var theme = ProjectTheme(company.Profile.Landing);
         var slug = BuildSlug(company.Profile.Name, company.Ordinal);
         var orders = await LoadOrdersAsync(company, cancellationToken);
-        var open = orders.Where(IsOpen).Select(ProjectCommission).ToArray();
+        // Members claim open commissions on the commission sheet, where the claim names a
+        // Lodestone character, so each open commission carries its public sheet URL.
+        var open = orders
+            .Where(IsOpen)
+            .Select(ProjectCommission)
+            .Select(projection => projection with { SheetUrl = BuildPublicUrl(projection.PublicBriefId) })
+            .ToArray();
         var teaser = new CompanyHubTeaserResponse(
             "teaser",
             company.Profile.Id.ToString("D"),

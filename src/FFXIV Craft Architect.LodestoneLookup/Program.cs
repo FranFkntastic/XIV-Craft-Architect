@@ -216,6 +216,7 @@ builder.Services.AddSingleton<CompanyCrafterConsolidationService>();
 builder.Services.AddHostedService<CompanyCrafterConsolidationHostedService>();
 builder.Services.AddSingleton<CompanyRetirementService>();
 builder.Services.AddSingleton<CompanyCharacterApprovalService>();
+builder.Services.AddSingleton<CompanyCrafterRecordService>();
 builder.Services.AddSingleton<CompanyCharacterApprovalBackfillService>();
 builder.Services.AddSingleton<CompanyHubService>();
 builder.Services.AddHostedService<FounderMembershipReconciler>();

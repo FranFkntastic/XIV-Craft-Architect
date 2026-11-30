@@ -122,6 +122,37 @@ public sealed partial class SqliteMembershipStore
     }
 
     /// <summary>
+    /// The account's own active approvals, across companies, oldest first.
+    /// </summary>
+    public async Task<IReadOnlyList<CompanyCharacterApproval>> LoadActiveCharacterApprovalsForAccountAsync(
+        Guid accountProfileId,
+        CancellationToken cancellationToken = default)
+    {
+        if (accountProfileId == Guid.Empty)
+        {
+            return [];
+        }
+
+        await using var connection = await OpenAsync(cancellationToken);
+        await EnsureSchemaAsync(connection, cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT {ApprovalColumns}
+            FROM company_character_approvals
+            WHERE account_profile_id = $accountProfileId AND revoked_at_utc IS NULL
+            ORDER BY approved_at_utc, approval_id;
+            """;
+        command.Parameters.AddWithValue("$accountProfileId", accountProfileId.ToString("D"));
+        var approvals = new List<CompanyCharacterApproval>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            approvals.Add(ReadCharacterApproval(reader));
+        }
+        return approvals;
+    }
+
+    /// <summary>
     /// Records that the account is the character in this company. Recording an
     /// approval that already stands for the same account is a replay that changes
     /// nothing; a character approved for another account is refused as a conflict and

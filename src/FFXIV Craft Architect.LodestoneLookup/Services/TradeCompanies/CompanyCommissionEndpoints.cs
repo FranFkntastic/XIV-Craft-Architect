@@ -39,6 +39,16 @@ public sealed record IssueCompanyCommissionClaimLinkResponse(string ClaimUrl);
 
 public sealed record CompanyCommissionAccountClaimStanding(bool Eligible);
 
+public sealed record CompanyCommissionApprovedCharacter(
+    string LodestoneCharacterId,
+    string CharacterName,
+    string HomeWorld,
+    string? DataCenter,
+    string LodestoneProfileUrl);
+
+public sealed record CompanyCommissionApprovedCharactersResponse(
+    IReadOnlyList<CompanyCommissionApprovedCharacter> Characters);
+
 public static class CompanyCommissionEndpoints
 {
     private static readonly JsonSerializerOptions JsonOptions =
@@ -156,6 +166,7 @@ public static class CompanyCommissionEndpoints
                 HostedCompanyCommissionService commissions,
                 DiscordClaimContactCommitter claimContacts,
                 SqliteDiscordIdentityStore identities,
+                LegacyCrafterAccountResolver crafterAccounts,
                 CancellationToken cancellationToken) =>
             {
                 var account = await accessResolver.ResolveAccountAsync(request, cancellationToken);
@@ -218,23 +229,50 @@ public static class CompanyCommissionEndpoints
                     return ClaimRequiresAccount();
                 }
 
-                var command = new ClaimCompanyCommissionCommand(
-                    new CompanyCommissionCommandContext(
-                        parsedCompanyId,
-                        commissionId,
-                        snapshot.Envelope.RecordRevision,
-                        snapshot.CompanyRevision,
-                        Guid.NewGuid(),
-                        CompanyCommissionProtocol.Version1),
-                    commission.CurrentTermsVersion,
-                    null,
+                // A member claims as one exact Lodestone character, verified the same
+                // way the public claim verifies it; clearance comes only from an
+                // approval of this account and character.
+                CompanyCommissionClaimantCharacter character;
+                try
+                {
+                    var supplied = await ReadMemberClaimCharacterAsync(request, cancellationToken);
+                    if (supplied == null)
+                    {
+                        return MemberClaimCharacterRequired();
+                    }
+                    character = SanitizeClaimantCharacter(supplied, requireClaimantCharacterId: false);
+                }
+                catch (JsonException exception)
+                {
+                    return InvalidCommand(exception.Message);
+                }
+
+                var (existingCrafterId, confirmed) = await ResolveExactClaimCrafterAsync(
+                    parsedCompanyId,
                     account.ProfileId,
-                    identity == null
-                        ? null
-                        : new CompanyCommissionClaimAccountEvidence(
-                            account.ProfileId,
-                            identity.DiscordUserId,
-                            identity.DisplayNameSnapshot));
+                    character.LodestoneCharacterId,
+                    crafterAccounts,
+                    memberships,
+                    cancellationToken);
+                var command = BindClaimToAccount(
+                    new ClaimCompanyCommissionCommand(
+                        new CompanyCommissionCommandContext(
+                            parsedCompanyId,
+                            commissionId,
+                            snapshot.Envelope.RecordRevision,
+                            snapshot.CompanyRevision,
+                            Guid.NewGuid(),
+                            CompanyCommissionProtocol.Version1),
+                        commission.CurrentTermsVersion,
+                        character,
+                        ExistingCrafterId: null),
+                    parsedCompanyId,
+                    existingCrafterId,
+                    new CompanyCommissionClaimAccountEvidence(
+                        account.ProfileId,
+                        identity.DiscordUserId,
+                        identity.DisplayNameSnapshot),
+                    confirmed);
                 var mutation = await commissions.ExecuteMemberAsync(
                     access,
                     account.ProfileId,
@@ -378,6 +416,7 @@ public static class CompanyCommissionEndpoints
                 SqliteCompanyCommissionCapabilityStore capabilities,
                 LegacyCrafterAccountResolver crafterAccounts,
                 CompanyCharacterApprovalService characterApprovals,
+                CompanyCrafterRecordService crafterRecords,
                 TimeProvider timeProvider,
                 CancellationToken cancellationToken) =>
             {
@@ -468,12 +507,48 @@ public static class CompanyCommissionEndpoints
                 // loser is refused and commits nothing. A reservation this request made is
                 // released if the commission then does not commit.
                 CompanyCharacterApproval? reservation = null;
-                if (command is ConfirmCompanyCommissionIdentityCommand confirm)
+                if (command is ConfirmCompanyCommissionIdentityCommand requested)
                 {
                     var current = await commissions.LoadOwnerAsync(
                         access,
                         commissionId,
                         cancellationToken);
+                    // The host owns the crafter record: it reuses the company's record
+                    // for the claimed character or creates it from the claim. A crafter
+                    // ID sent by an older client is ignored.
+                    var confirm = requested;
+                    if (current?.Order.CompanyCommission is { ActiveClaim: not null, ClaimantCharacter: { } claimant } &&
+                        string.Equals(
+                            claimant.LodestoneCharacterId,
+                            requested.LodestoneCharacterId,
+                            StringComparison.Ordinal))
+                    {
+                        var record = await crafterRecords.ResolveOrCreateAsync(
+                            access.CompanyId,
+                            claimant,
+                            cancellationToken);
+                        if (record.CrafterId is not { } crafterId)
+                        {
+                            return Results.Conflict(new MembershipErrorResponse(
+                                record.ErrorCode ?? "crafter_record_unavailable",
+                                record.ErrorMessage ?? "The company crafter record could not be resolved."));
+                        }
+                        var context = requested.Context;
+                        // Creating the record advances the company revision by exactly
+                        // this write. When nothing else changed since the commissioner
+                        // loaded the claim, the confirmation stays current; any other
+                        // change still fails it as a revision conflict.
+                        if (record.CreatedAtServerRevision is { } createdAt &&
+                            context.ExpectedCompanyRevision.Value == createdAt - 1)
+                        {
+                            context = context with
+                            {
+                                ExpectedCompanyRevision = new CompanyRecordRevision(createdAt)
+                            };
+                        }
+                        confirm = requested with { Context = context, CrafterId = crafterId };
+                        command = confirm;
+                    }
                     var reserved = await characterApprovals.ReserveConfirmationAsync(
                         current?.Order.CompanyCommission,
                         confirm,
@@ -857,6 +932,7 @@ public static class CompanyCommissionEndpoints
                             cancellationToken);
                     command = BindClaimToAccount(
                         claim,
+                        capability.CompanyId,
                         existingCrafterId,
                         new CompanyCommissionClaimAccountEvidence(
                             claimAccount.ProfileId,
@@ -1090,6 +1166,84 @@ public static class CompanyCommissionEndpoints
                         ownership.CompanyId,
                         cancellationToken)));
             });
+
+        // The signed-in account's own approved characters in the brief's company, so a
+        // returning crafter claims as one of them. Only ever the caller's approvals.
+        app.MapGet(
+            "/xivdata/commission-briefs/{publicId}/approved-characters",
+            async (
+                string publicId,
+                HttpRequest request,
+                MembershipAccessResolver accessResolver,
+                ProfileHostedTradeCompanyService companyService,
+                SqliteMembershipStore memberships,
+                LegacyCrafterAccountResolver crafterAccounts,
+                CancellationToken cancellationToken) =>
+            {
+                if (string.IsNullOrWhiteSpace(publicId) ||
+                    publicId.Length > SqliteCompanyCommissionCapabilityStore
+                        .MaximumPublicBriefIdLength)
+                {
+                    return Results.NotFound();
+                }
+                var account = await accessResolver.ResolveAccountAsync(
+                    request,
+                    cancellationToken);
+                if (account == null)
+                {
+                    return Results.Unauthorized();
+                }
+                var ownership = await companyService.ResolvePublicationOwnershipAsync(
+                    publicId,
+                    cancellationToken);
+                if (ownership == null)
+                {
+                    return Results.NotFound();
+                }
+
+                var approvals = (await memberships.LoadActiveCharacterApprovalsForAccountAsync(
+                        account.ProfileId,
+                        cancellationToken))
+                    .Where(approval => approval.CompanyId == ownership.CompanyId)
+                    .ToArray();
+                if (approvals.Length == 0)
+                {
+                    return Results.Ok(new CompanyCommissionApprovedCharactersResponse([]));
+                }
+                var crafters = await crafterAccounts.LoadCompanyCraftersAsync(
+                    ownership.CompanyId,
+                    cancellationToken);
+                var characters = new List<CompanyCommissionApprovedCharacter>();
+                foreach (var approval in approvals)
+                {
+                    // Approvals hold no name or world; the company's record for the
+                    // character does. An approval whose record is gone is not offered.
+                    var crafter = crafters.FirstOrDefault(row => row.Crafter.Id == approval.CrafterId)?.Crafter
+                        ?? crafters
+                            .Where(row => string.Equals(
+                                SqliteMembershipStore.NormalizeApprovalLodestoneId(row.Crafter.LodestoneCharacterId),
+                                approval.LodestoneCharacterId,
+                                StringComparison.Ordinal))
+                            .OrderBy(row => row.Crafter.CreatedAtUtc)
+                            .Select(row => row.Crafter)
+                            .FirstOrDefault();
+                    if (crafter == null ||
+                        string.IsNullOrWhiteSpace(crafter.DisplayName) ||
+                        string.IsNullOrWhiteSpace(crafter.WorldName))
+                    {
+                        continue;
+                    }
+                    characters.Add(new CompanyCommissionApprovedCharacter(
+                        approval.LodestoneCharacterId,
+                        crafter.DisplayName.Trim(),
+                        crafter.WorldName.Trim(),
+                        string.IsNullOrWhiteSpace(crafter.DataCenter) ? null : crafter.DataCenter.Trim(),
+                        IsLodestoneCandidate(approval.LodestoneCharacterId, crafter.LodestoneProfileUrl?.Trim())
+                            ? crafter.LodestoneProfileUrl!.Trim()
+                            : $"https://na.finalfantasyxiv.com/lodestone/character/{approval.LodestoneCharacterId}/"));
+                }
+                return Results.Ok(new CompanyCommissionApprovedCharactersResponse(characters));
+            });
     }
 
     // D8/K3: an account the Crafter hub shows this open commission to claims it with the
@@ -1262,6 +1416,7 @@ public static class CompanyCommissionEndpoints
                 cancellationToken);
             claim = BindClaimToAccount(
                 claim,
+                ownership.CompanyId,
                 existingCrafterId,
                 new CompanyCommissionClaimAccountEvidence(
                     account.ProfileId,
@@ -1583,7 +1738,8 @@ public static class CompanyCommissionEndpoints
                     var character = payload.ClaimantCharacter == null
                         ? null
                         : SanitizeClaimantCharacter(
-                            payload.ClaimantCharacter);
+                            payload.ClaimantCharacter,
+                            requireClaimantCharacterId: false);
                     return (
                         new ClaimCompanyCommissionCommand(
                             context,
@@ -1757,10 +1913,13 @@ public static class CompanyCommissionEndpoints
     private static bool IsValidParticipantCredential(string? credential) =>
         SqliteCompanyCommissionCapabilityStore.IsValidCapability(credential);
 
+    // Claims no longer need a browser-minted character ID: the host assigns it. Older
+    // clients still send one; it is accepted and replaced.
     private static CompanyCommissionClaimantCharacter SanitizeClaimantCharacter(
-        CompanyCommissionClaimantCharacter supplied)
+        CompanyCommissionClaimantCharacter supplied,
+        bool requireClaimantCharacterId = true)
     {
-        if (supplied.ClaimantCharacterId == Guid.Empty ||
+        if ((requireClaimantCharacterId && supplied.ClaimantCharacterId == Guid.Empty) ||
             !IsBounded(supplied.CharacterName, 64) ||
             !IsBounded(supplied.HomeWorld, 64) ||
             supplied.SubmittedAtUtc == default ||
@@ -1872,6 +2031,25 @@ public static class CompanyCommissionEndpoints
             message
         });
 
+    private static async Task<CompanyCommissionClaimantCharacter?> ReadMemberClaimCharacterAsync(
+        HttpRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!request.HasJsonContentType())
+        {
+            return null;
+        }
+        var body = await request.ReadFromJsonAsync<MemberClaimPayload>(JsonOptions, cancellationToken);
+        return body?.ClaimantCharacter;
+    }
+
+    // Older company-hub clients claim without a character. Refusing them is deliberate:
+    // a member claim is the same character-bound claim the commission page makes.
+    private static IResult MemberClaimCharacterRequired() =>
+        Results.BadRequest(new MembershipErrorResponse(
+            "claimant_character_required",
+            "Claiming now needs a Lodestone character. Reload the page and claim from the commission sheet; no claim was submitted."));
+
     private static IResult MembershipForbidden(CompanyMembership? membership) =>
         Results.Json(
             new MembershipErrorResponse(
@@ -1881,29 +2059,53 @@ public static class CompanyCommissionEndpoints
                     : "The company membership is not active."),
             statusCode: StatusCodes.Status403Forbidden);
 
+    // Binds a claim to the signed-in account. The claim names the company's existing
+    // record for the character when there is one, otherwise the ID the host will create
+    // that record under on confirmation; a browser-supplied character ID is ignored.
     private static ClaimCompanyCommissionCommand BindClaimToAccount(
         ClaimCompanyCommissionCommand claim,
+        CompanyId companyId,
         Guid? existingCrafterId,
         CompanyCommissionClaimAccountEvidence evidence,
         bool confirmed = false) =>
+        BindClaim(
+            claim,
+            existingCrafterId ?? ServerClaimantCharacterId(companyId, claim.ClaimantCharacter),
+            evidence,
+            confirmed ? existingCrafterId : null);
+
+    private static ClaimCompanyCommissionCommand BindClaim(
+        ClaimCompanyCommissionCommand claim,
+        Guid? claimantCharacterId,
+        CompanyCommissionClaimAccountEvidence evidence,
+        Guid? confirmedCrafterId) =>
         claim with
         {
-            ExistingCrafterId = confirmed ? existingCrafterId : null,
+            ExistingCrafterId = confirmedCrafterId,
             ClaimantCharacter = claim.ClaimantCharacter == null
                 ? null
                 : claim.ClaimantCharacter with
                 {
-                    ClaimantCharacterId = existingCrafterId ??
+                    ClaimantCharacterId = claimantCharacterId ??
                         claim.ClaimantCharacter.ClaimantCharacterId
                 },
             AccountEvidence = evidence
         };
 
+    private static Guid? ServerClaimantCharacterId(
+        CompanyId companyId,
+        CompanyCommissionClaimantCharacter? character) =>
+        SqliteMembershipStore.NormalizeApprovalLodestoneId(character?.LodestoneCharacterId) is { } lodestone
+            ? CompanyCrafterRecordService.CrafterIdFor(companyId, lodestone)
+            : null;
+
     // Rebuild the account-bound command with the evidence it committed with. The
     // crafter is never taken from the record, so a retry carrying a different
-    // claimant character still fails as a changed command; it is the browser's own ID
-    // or the account's reused crafter as resolved for this retry. Anything else
-    // replays as sent and the service reports the mismatch.
+    // claimant character still fails as a changed command. Candidates are the forms a
+    // claim could have committed in: the host-derived character ID, the account's
+    // reused crafter as resolved for this retry, or (before the host owned the ID) the
+    // browser's own ID. Anything else replays as sent and the service reports the
+    // mismatch.
     private static async Task<ICompanyCommissionParticipantCommand> RebuildRecordedClaimAsync(
         ClaimCompanyCommissionCommand claim,
         RecordedCompanyCommissionCommand recorded,
@@ -1918,11 +2120,16 @@ public static class CompanyCommissionEndpoints
             return claim;
         }
 
-        var asSent = BindClaimToAccount(claim, null, evidence);
+        var asSent = BindClaim(claim, null, evidence, null);
         if (HostedCompanyCommissionService.MatchesRecordedFingerprint(asSent, recorded) ||
             claim.ClaimantCharacter == null)
         {
             return asSent;
+        }
+        var derived = BindClaimToAccount(claim, companyId, null, evidence);
+        if (HostedCompanyCommissionService.MatchesRecordedFingerprint(derived, recorded))
+        {
+            return derived;
         }
 
         // Resolve the crafter the way the claim itself does. Claims committed before the
@@ -1942,11 +2149,11 @@ public static class CompanyCommissionEndpoints
             cancellationToken);
         // The claim may have been confirmed after it committed, so the current claim
         // cannot say which form was recorded; accept whichever form matches.
-        foreach (var reused in new[] { exact, accountReused }.Distinct())
+        foreach (var reused in new[] { exact, accountReused }.Where(id => id.HasValue).Distinct())
         {
             foreach (var confirmed in new[] { false, true })
             {
-                var rebuilt = BindClaimToAccount(claim, reused, evidence, confirmed && reused.HasValue);
+                var rebuilt = BindClaim(claim, reused, evidence, confirmed ? reused : null);
                 if (HostedCompanyCommissionService.MatchesRecordedFingerprint(rebuilt, recorded))
                 {
                     return rebuilt;
@@ -2126,6 +2333,9 @@ public static class CompanyCommissionEndpoints
         int TermsVersion,
         CompanyCommissionClaimantCharacter? ClaimantCharacter,
         string NewParticipantCredential);
+
+    private sealed record MemberClaimPayload(
+        CompanyCommissionClaimantCharacter? ClaimantCharacter);
 
     private sealed record RecoveryPayload(
         Guid RecoveryGrantId,

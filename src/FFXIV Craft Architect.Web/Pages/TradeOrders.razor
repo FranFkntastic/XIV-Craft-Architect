@@ -840,13 +840,12 @@
                                           operationsCommission.Gates.Identity.State ==
                                           CompanyCommissionClearanceState.Pending)
                                      {
+                                         var identityConflict = GetCommissionIdentityConflict(operationsCommission);
+                                         var conflictAccountName = FormatApprovedAccountName(identityConflict);
                                          <section class="trade-orders-operation-card is-attention">
                                              <div class="trade-orders-operation-card-heading">
                                                  <div>
                                                      <MudText Typo="Typo.subtitle2">Claimant Identity</MudText>
-                                                     <MudText Typo="Typo.caption" Color="Color.Secondary">
-                                                         Claim reserved; assignment waits for a company roster identity.
-                                                     </MudText>
                                                  </div>
                                                  <span class="trade-orders-publication-chip is-attention">Review</span>
                                              </div>
@@ -855,39 +854,56 @@
                                                      <span>Character</span>
                                                      <strong>@($"{operationsCharacter.CharacterName} @ {operationsCharacter.HomeWorld}")</strong>
                                                      <small>
-                                                         @(string.IsNullOrWhiteSpace(operationsCharacter.LodestoneCharacterId)
-                                                             ? "Lodestone verification missing"
-                                                             : $"Lodestone {operationsCharacter.LodestoneCharacterId}")
+                                                         @if (string.IsNullOrWhiteSpace(operationsCharacter.LodestoneProfileUrl))
+                                                         {
+                                                             @("Lodestone verification missing")
+                                                         }
+                                                         else
+                                                         {
+                                                             <a href="@operationsCharacter.LodestoneProfileUrl"
+                                                                target="_blank"
+                                                                rel="noopener">Lodestone profile ↗</a>
+                                                         }
                                                      </small>
                                                  </div>
                                                  <div>
+                                                     <span>Discord account</span>
                                                      @if (operationsCommission.ActiveClaim?.AccountEvidence is { } claimAccount)
                                                      {
-                                                         <span>Discord account</span>
                                                          <strong>@claimAccount.DiscordDisplayNameSnapshot</strong>
-                                                         <small>@($"OAuth verified · User ID {claimAccount.DiscordUserId}")</small>
+                                                         <small>Verified by sign-in</small>
                                                      }
                                                      else
                                                      {
-                                                         <span>Discord account</span>
                                                          <strong>Not recorded</strong>
                                                          <small>Claimed before Discord sign-in was required</small>
                                                      }
                                                  </div>
                                              </div>
-                                             <div class="trade-orders-identity-review">
-                                                 <CompactSelectField Id="commission-identity-crafter"
-                                                                     Label="Company crafter"
-                                                                     Tooltip="Link an existing matching crafter or create one from this confirmed identity."
-                                                                     @bind-Value="CommissionIdentityCrafterValue"
-                                                                     Options="GetCommissionCrafterOptions()"
-                                                                     Disabled="@_isCommissionCommandRunning" />
-                                                 <MudButton Variant="Variant.Filled"
-                                                            Color="Color.Primary"
-                                                            Disabled="@(_isCommissionCommandRunning || string.IsNullOrWhiteSpace(operationsCharacter.LodestoneCharacterId))"
-                                                            OnClick="ConfirmCommissionIdentityAsync">
-                                                     Confirm + Assign
-                                                 </MudButton>
+                                             @if (identityConflict != null)
+                                             {
+                                                 <div class="trade-orders-inline-actions">
+                                                     <span>
+                                                         Approved for <strong>@conflictAccountName</strong>@(identityConflict.ApprovedAtUtc is { } approvedAt ? $" since {approvedAt.ToLocalTime():MMM d}" : string.Empty)
+                                                     </span>
+                                                     <MudButton Variant="Variant.Outlined"
+                                                                Color="Color.Warning"
+                                                                Size="Size.Small"
+                                                                Disabled="@_isCommissionCommandRunning"
+                                                                OnClick="RevokeCommissionIdentityApprovalAsync">
+                                                         @($"Revoke {conflictAccountName}'s approval")
+                                                     </MudButton>
+                                                 </div>
+                                             }
+                                             <div class="trade-orders-inline-actions">
+                                                 <span title="@(identityConflict == null ? null : $"Approved for {conflictAccountName}")">
+                                                     <MudButton Variant="Variant.Filled"
+                                                                Color="Color.Primary"
+                                                                Disabled="@(_isCommissionCommandRunning || identityConflict != null || string.IsNullOrWhiteSpace(operationsCharacter.LodestoneCharacterId))"
+                                                                OnClick="ConfirmCommissionIdentityAsync">
+                                                         Confirm
+                                                     </MudButton>
+                                                 </span>
                                              </div>
                                              <details class="trade-orders-exception-disclosure">
                                                  <summary>Reject or release this claim</summary>
@@ -2389,7 +2405,7 @@
                                                      Copy Claim Link
                                                  </MudButton>
                                              }
-                                             else if (sharingCommission.ActiveClaim != null)
+                                             else if (sharingCommission.ActiveClaim is { AccountEvidence: null })
                                              {
                                                  <MudButton Variant="Variant.Outlined"
                                                             Color="Color.Secondary"
