@@ -45,7 +45,7 @@ public sealed record CompanyRetirementReport(
 // and nothing is mutated. Applying tombstones the company row, its crafters and its
 // company-scoped records through the revision path (marked retired so stale browser
 // copies cannot restore them) and closes the company's satellite state: memberships,
-// invitations, crafter bindings, public briefs and capabilities, Discord routes,
+// invitations, character approvals, public briefs and capabilities, Discord routes,
 // notifications, claim contacts and publications, and participant bootstraps.
 public sealed class CompanyRetirementService(
     ProfileHostOptions profileOptions,
