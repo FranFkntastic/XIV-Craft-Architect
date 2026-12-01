@@ -206,18 +206,9 @@ builder.Services.AddSingleton<ProfileHostedTradeCompanyService>();
 builder.Services.AddSingleton<TradeCompanyAuthorization>();
 builder.Services.AddSingleton<MembershipAccessResolver>();
 builder.Services.AddSingleton<LegacyCrafterAccountResolver>();
-builder.Services.AddSingleton(new CompanyCrafterConsolidationOptions
-{
-    Mode = builder.Configuration.GetValue(
-        "TradeCrafterConsolidation:Mode",
-        CompanyCrafterConsolidationMode.DryRun)
-});
-builder.Services.AddSingleton<CompanyCrafterConsolidationService>();
-builder.Services.AddHostedService<CompanyCrafterConsolidationHostedService>();
 builder.Services.AddSingleton<CompanyRetirementService>();
 builder.Services.AddSingleton<CompanyCharacterApprovalService>();
 builder.Services.AddSingleton<CompanyCrafterRecordService>();
-builder.Services.AddSingleton<CompanyCharacterApprovalBackfillService>();
 builder.Services.AddSingleton<CompanyHubService>();
 builder.Services.AddHostedService<FounderMembershipReconciler>();
 builder.Services.AddSingleton<SqliteCompanyCommissionCapabilityStore>();
@@ -561,30 +552,11 @@ static async Task RunProfileHostProvisioningCommandAsync(
                 });
                 break;
             }
-        case ProfileHostProvisioningAction.ConsolidateCrafters:
-            {
-                var consolidation = scope.ServiceProvider
-                    .GetRequiredService<CompanyCrafterConsolidationService>();
-                WriteJson(await consolidation.RunAsync(command.DryRun, cancellationToken));
-                break;
-            }
         case ProfileHostProvisioningAction.RebuildClaimLookup:
             {
                 var projection = scope.ServiceProvider
                     .GetRequiredService<AccountClaimProjectionService>();
                 WriteJson(await projection.RebuildAsync(command.DryRun, cancellationToken));
-                break;
-            }
-        case ProfileHostProvisioningAction.BackfillCharacterApprovals:
-            {
-                var backfill = scope.ServiceProvider
-                    .GetRequiredService<CompanyCharacterApprovalBackfillService>();
-                var report = await backfill.RunAsync(command.DryRun, cancellationToken);
-                WriteJson(report);
-                if (report.Failed > 0)
-                {
-                    Environment.ExitCode = 2;
-                }
                 break;
             }
         case ProfileHostProvisioningAction.RetireCompanies:

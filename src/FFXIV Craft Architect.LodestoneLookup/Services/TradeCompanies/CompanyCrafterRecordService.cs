@@ -174,9 +174,8 @@ public sealed class CompanyCrafterRecordService(
             "The company crafter record kept changing while it was being created. Try again.");
     }
 
-    // The one live record for this character. Legacy duplicates still exist until
-    // consolidation merges them; the approved record wins, then the record the claim
-    // already names, then the oldest.
+    // The one live record for this character. Older data can hold duplicates; the
+    // approved record wins, then the record the claim already names, then the oldest.
     private async Task<Guid?> FindAsync(
         string hostProfileId,
         CompanyId companyId,
