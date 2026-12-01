@@ -13,7 +13,6 @@ public sealed record CompanyOwnershipTransferBody(
     string PreviousOwnerDisposition,
     Guid IdempotencyKey,
     string ExpectedScopeFingerprint);
-public sealed record LegacyCrafterBindingBody(Guid AccountProfileId);
 public sealed record MembershipRoleUpdateBody(string Role);
 public sealed record MembershipInvitationIssueBody(
     Guid? LegacyCrafterId,
@@ -92,19 +91,11 @@ public sealed record CompanyMemberResponse(
     DateTimeOffset? DecidedAtUtc,
     bool DiscordLinked,
     bool CanReceiveOwnership);
-public sealed record LegacyCrafterCandidateResponse(
-    Guid LegacyCrafterId,
+public sealed record CompanyCrafterRecordResponse(
+    Guid CrafterId,
     string DisplayName,
     string? WorldName,
     string? LodestoneCharacterId);
-public sealed record LegacyCrafterBindingResponse(
-    Guid LegacyCrafterId,
-    Guid AccountProfileId,
-    string Evidence,
-    DateTimeOffset CreatedAtUtc);
-public sealed record CompanyCrafterBindingResponse(
-    Guid LegacyCrafterId,
-    Guid AccountProfileId);
 public sealed record CompanyCharacterApprovalResponse(
     Guid ApprovalId,
     Guid AccountProfileId,
@@ -121,9 +112,6 @@ public sealed record CompanyCharacterApprovalRevocationResponse(
     // "revoked" when this request ended the approval, "already_revoked" when it had ended before.
     string Outcome,
     CompanyCharacterApprovalResponse Approval);
-public sealed record LegacyCrafterMigrationResponse(
-    IReadOnlyList<LegacyCrafterCandidateResponse> LegacyCrafters,
-    IReadOnlyList<LegacyCrafterBindingResponse> Bindings);
 
 public static class MembershipEndpoints
 {
@@ -142,7 +130,6 @@ public static class MembershipEndpoints
                 SqliteDiscordIdentityStore identities,
                 ProfileHostedTradeCompanyService companyService,
                 SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
                 CancellationToken cancellationToken) =>
             {
                 if (!options.Enabled)
@@ -185,10 +172,6 @@ public static class MembershipEndpoints
                                 "This company closed your membership. Ask a company administrator for a new invitation."),
                             statusCode: StatusCodes.Status403Forbidden);
                     }
-                    await crafterAccounts.DiscoverCommittedDiscordBindingsAsync(
-                        parsedCompanyId,
-                        account.ProfileId,
-                        cancellationToken);
                     return Results.Ok(ToResponse(result.Membership!));
                 }
                 catch (ArgumentException exception)
@@ -366,16 +349,16 @@ public static class MembershipEndpoints
                     cancellationToken));
             });
 
+        // The company's crafter records, for choosing which one an invitation is for.
         companies.MapGet(
-            "/{companyId}/legacy-crafter-migration",
+            "/{companyId}/crafter-records",
             async (
                 string companyId,
                 HttpRequest request,
                 ProfileHostOptions options,
                 MembershipAccessResolver accessResolver,
                 ProfileHostedTradeCompanyService companyService,
-                SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 CancellationToken cancellationToken) =>
             {
                 var authorization = await AuthorizeCompanyAdministratorAsync(
@@ -390,169 +373,16 @@ public static class MembershipEndpoints
                     return authorization.Error;
                 }
 
-                var companyMemberships = await memberships.LoadForCompanyAsync(
+                var candidates = await crafterDirectory.LoadCandidatesAsync(
                     authorization.CompanyId,
                     cancellationToken);
-                foreach (var membership in companyMemberships.Where(item =>
-                             item.State is MembershipState.Pending or MembershipState.Active))
-                {
-                    await crafterAccounts.DiscoverCommittedDiscordBindingsAsync(
-                        authorization.CompanyId,
-                        membership.AccountProfileId,
-                        cancellationToken);
-                }
-
-                var candidates = await crafterAccounts.LoadCandidatesAsync(
-                    authorization.CompanyId,
-                    cancellationToken);
-                var bindings = await memberships.LoadCrafterBindingsAsync(
-                    authorization.CompanyId,
-                    cancellationToken);
-                return Results.Ok(new LegacyCrafterMigrationResponse(
-                    candidates.Select(item => new LegacyCrafterCandidateResponse(
-                        item.LegacyCrafterId,
+                return Results.Ok(candidates
+                    .Select(item => new CompanyCrafterRecordResponse(
+                        item.CrafterId,
                         item.DisplayName,
                         item.WorldName,
-                        item.LodestoneCharacterId)).ToArray(),
-                    bindings.Select(item => new LegacyCrafterBindingResponse(
-                        item.LegacyCrafterId,
-                        item.AccountProfileId,
-                        item.Evidence.ToString(),
-                        item.CreatedAtUtc)).ToArray()));
-            });
-
-        // Member-readable: which contractor record belongs to which account. Pairs only;
-        // migration candidates, evidence, invitations and requests stay administrator-only.
-        companies.MapGet(
-            "/{companyId}/crafter-bindings",
-            async (
-                string companyId,
-                HttpRequest request,
-                ProfileHostOptions options,
-                MembershipAccessResolver accessResolver,
-                ProfileHostedTradeCompanyService companyService,
-                SqliteMembershipStore memberships,
-                CancellationToken cancellationToken) =>
-            {
-                var authorization = await AuthorizeActiveCompanyMemberAsync(
-                    companyId,
-                    request,
-                    options,
-                    accessResolver,
-                    companyService,
-                    memberships,
-                    cancellationToken);
-                if (authorization.Error != null)
-                {
-                    return authorization.Error;
-                }
-
-                var bindings = await memberships.LoadCrafterBindingsAsync(
-                    authorization.CompanyId,
-                    cancellationToken);
-                return Results.Ok(bindings
-                    .Select(item => new CompanyCrafterBindingResponse(
-                        item.LegacyCrafterId,
-                        item.AccountProfileId))
+                        item.LodestoneCharacterId))
                     .ToArray());
-            });
-
-        companies.MapPut(
-            "/{companyId}/legacy-crafter-bindings/{legacyCrafterId:guid}",
-            async (
-                string companyId,
-                Guid legacyCrafterId,
-                LegacyCrafterBindingBody body,
-                HttpRequest request,
-                ProfileHostOptions options,
-                MembershipAccessResolver accessResolver,
-                ProfileHostedTradeCompanyService companyService,
-                SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
-                CancellationToken cancellationToken) =>
-            {
-                var authorization = await AuthorizeCompanyAdministratorAsync(
-                    companyId,
-                    request,
-                    options,
-                    accessResolver,
-                    companyService,
-                    cancellationToken);
-                if (authorization.Error != null)
-                {
-                    return authorization.Error;
-                }
-                var targetMembership = body.AccountProfileId == Guid.Empty
-                    ? null
-                    : await memberships.LoadAsync(
-                        authorization.CompanyId,
-                        body.AccountProfileId,
-                        cancellationToken);
-                if (targetMembership is not
-                    { State: MembershipState.Pending or MembershipState.Active } ||
-                    !await crafterAccounts.IsCompanyCrafterAsync(
-                        authorization.CompanyId,
-                        legacyCrafterId,
-                        cancellationToken))
-                {
-                    return Results.BadRequest(new MembershipErrorResponse(
-                        "invalid_crafter_binding",
-                        "Choose a company member and a freelancer record from this company."));
-                }
-
-                var result = await memberships.BindCrafterAsync(
-                    authorization.CompanyId,
-                    legacyCrafterId,
-                    body.AccountProfileId,
-                    CrafterAccountBindingEvidence.OperatorConfirmed,
-                    authorization.Account!.ProfileId,
-                    cancellationToken);
-                return result.Status switch
-                {
-                    CrafterAccountBindingMutationStatus.Applied or
-                        CrafterAccountBindingMutationStatus.Replayed => Results.Ok(
-                            new LegacyCrafterBindingResponse(
-                                result.Binding!.LegacyCrafterId,
-                                result.Binding.AccountProfileId,
-                                result.Binding.Evidence.ToString(),
-                                result.Binding.CreatedAtUtc)),
-                    _ => Results.Conflict(new MembershipErrorResponse(
-                        "crafter_already_connected",
-                        "That freelancer record is already connected to another account."))
-                };
-            });
-
-        companies.MapDelete(
-            "/{companyId}/legacy-crafter-bindings/{legacyCrafterId:guid}",
-            async (
-                string companyId,
-                Guid legacyCrafterId,
-                HttpRequest request,
-                ProfileHostOptions options,
-                MembershipAccessResolver accessResolver,
-                ProfileHostedTradeCompanyService companyService,
-                SqliteMembershipStore memberships,
-                CancellationToken cancellationToken) =>
-            {
-                var authorization = await AuthorizeCompanyAdministratorAsync(
-                    companyId,
-                    request,
-                    options,
-                    accessResolver,
-                    companyService,
-                    cancellationToken);
-                if (authorization.Error != null)
-                {
-                    return authorization.Error;
-                }
-                var result = await memberships.UnbindCrafterAsync(
-                    authorization.CompanyId,
-                    legacyCrafterId,
-                    authorization.Account!.ProfileId,
-                    cancellationToken);
-                return result.Status == CrafterAccountBindingMutationStatus.NotFound
-                    ? Results.NotFound()
-                    : Results.NoContent();
             });
 
         // Standing character approvals: which account a commissioner approved as which
@@ -569,7 +399,7 @@ public static class MembershipEndpoints
                 MembershipAccessResolver accessResolver,
                 ProfileHostedTradeCompanyService companyService,
                 SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 CompanyCharacterApprovalService characterApprovals,
                 CancellationToken cancellationToken) =>
             {
@@ -589,7 +419,7 @@ public static class MembershipEndpoints
                     authorization.CompanyId,
                     includeRevoked == true,
                     cancellationToken);
-                var crafters = (await crafterAccounts.LoadCompanyCraftersAsync(
+                var crafters = (await crafterDirectory.LoadCompanyCraftersAsync(
                         authorization.CompanyId,
                         cancellationToken))
                     .GroupBy(item => item.Crafter.Id)
@@ -616,7 +446,7 @@ public static class MembershipEndpoints
                 MembershipAccessResolver accessResolver,
                 ProfileHostedTradeCompanyService companyService,
                 SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 CompanyCharacterApprovalService characterApprovals,
                 ILoggerFactory loggerFactory,
                 CancellationToken cancellationToken) =>
@@ -658,7 +488,7 @@ public static class MembershipEndpoints
                         result.Approval.LodestoneCharacterId,
                         actorId);
                 }
-                var crafter = (await crafterAccounts.LoadCompanyCraftersAsync(
+                var crafter = (await crafterDirectory.LoadCompanyCraftersAsync(
                         authorization.CompanyId,
                         cancellationToken))
                     .FirstOrDefault(item => item.Crafter.Id == result.Approval.CrafterId)
@@ -682,7 +512,7 @@ public static class MembershipEndpoints
                 MembershipAccessResolver accessResolver,
                 ProfileHostedTradeCompanyService companyService,
                 SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 MembershipInvitationDiscordDelivery discordDelivery,
                 CancellationToken cancellationToken) =>
             {
@@ -698,7 +528,7 @@ public static class MembershipEndpoints
                     return authorization.Error;
                 }
                 if (body.LegacyCrafterId.HasValue &&
-                    !await crafterAccounts.IsCompanyCrafterAsync(
+                    !await crafterDirectory.IsCompanyCrafterAsync(
                         authorization.CompanyId,
                         body.LegacyCrafterId.Value,
                         cancellationToken))
@@ -707,16 +537,16 @@ public static class MembershipEndpoints
                         "invalid_invitation_seat",
                         "Choose a crafter from this company or invite without existing history."));
                 }
-                // A record bound to an account that is not a member (a contractor who claimed
-                // with Discord) stays invitable; consumption only admits that bound account.
+                // A record approved for an account that is not a member (a contractor who
+                // claimed with Discord) stays invitable.
                 if (body.LegacyCrafterId.HasValue &&
-                    (await memberships.LoadCrafterBindingsAsync(
+                    (await memberships.LoadActiveCharacterApprovalsAsync(
                         authorization.CompanyId,
-                        cancellationToken)).FirstOrDefault(binding =>
-                            binding.LegacyCrafterId == body.LegacyCrafterId.Value) is { } seatBinding &&
+                        cancellationToken)).FirstOrDefault(approval =>
+                            approval.CrafterId == body.LegacyCrafterId.Value) is { } seatApproval &&
                     await memberships.LoadForAccountAsync(
                         authorization.CompanyId,
-                        seatBinding.AccountProfileId,
+                        seatApproval.AccountProfileId,
                         cancellationToken) is { State: MembershipState.Active or MembershipState.Pending })
                 {
                     return Results.Conflict(new MembershipErrorResponse(
@@ -743,7 +573,7 @@ public static class MembershipEndpoints
                     authorization.CompanyId,
                     cancellationToken);
                 var legacyName = await ResolveLegacyCrafterNameAsync(
-                    crafterAccounts,
+                    crafterDirectory,
                     invitation.CompanyId,
                     invitation.LegacyCrafterId,
                     cancellationToken);
@@ -808,7 +638,7 @@ public static class MembershipEndpoints
                 MembershipAccessResolver accessResolver,
                 ProfileHostedTradeCompanyService companyService,
                 SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 MembershipInvitationDiscordDelivery discordDelivery,
                 CancellationToken cancellationToken) =>
             {
@@ -836,7 +666,7 @@ public static class MembershipEndpoints
                     authorization.CompanyId,
                     cancellationToken);
                 var legacyName = await ResolveLegacyCrafterNameAsync(
-                    crafterAccounts,
+                    crafterDirectory,
                     invitation.CompanyId,
                     invitation.LegacyCrafterId,
                     cancellationToken);
@@ -857,7 +687,7 @@ public static class MembershipEndpoints
                 MembershipAccessResolver accessResolver,
                 ProfileHostedTradeCompanyService companyService,
                 SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 CancellationToken cancellationToken) =>
             {
                 var authorization = await AuthorizeCompanyAdministratorAsync(
@@ -884,7 +714,7 @@ public static class MembershipEndpoints
                         invitation,
                         company!.Name,
                         await ResolveLegacyCrafterNameAsync(
-                            crafterAccounts,
+                            crafterDirectory,
                             invitation.CompanyId,
                             invitation.LegacyCrafterId,
                             cancellationToken)));
@@ -931,7 +761,7 @@ public static class MembershipEndpoints
                 ProfileHostOptions options,
                 ProfileHostedTradeCompanyService companyService,
                 SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 CancellationToken cancellationToken) =>
             {
                 if (!options.Enabled)
@@ -952,7 +782,7 @@ public static class MembershipEndpoints
                         invitation with { DiscordDelivery = null },
                         company.Name,
                         await ResolveLegacyCrafterNameAsync(
-                            crafterAccounts,
+                            crafterDirectory,
                             invitation.CompanyId,
                             invitation.LegacyCrafterId,
                             cancellationToken)));
@@ -999,10 +829,6 @@ public static class MembershipEndpoints
                             "invitation_predates_membership_decision",
                             "Your membership was denied or revoked after this invitation was issued. Ask a company administrator for a new invitation."),
                         statusCode: StatusCodes.Status403Forbidden),
-                    MembershipInvitationConsumptionStatus.BindingConflict => Results.Conflict(
-                        new MembershipErrorResponse(
-                            "invitation_history_conflict",
-                            "This crafter history was connected to another account before the invitation was accepted.")),
                     _ => Results.Json(
                         new MembershipErrorResponse(
                             "invitation_unavailable",
@@ -1675,7 +1501,7 @@ public static class MembershipEndpoints
             approval.RevokedAtUtc);
 
     private static async Task<string?> ResolveLegacyCrafterNameAsync(
-        LegacyCrafterAccountResolver crafterAccounts,
+        CompanyCrafterDirectory crafterDirectory,
         CompanyId companyId,
         Guid? legacyCrafterId,
         CancellationToken cancellationToken)
@@ -1684,8 +1510,8 @@ public static class MembershipEndpoints
         {
             return null;
         }
-        return (await crafterAccounts.LoadCandidatesAsync(companyId, cancellationToken))
-            .FirstOrDefault(candidate => candidate.LegacyCrafterId == legacyCrafterId.Value)
+        return (await crafterDirectory.LoadCandidatesAsync(companyId, cancellationToken))
+            .FirstOrDefault(candidate => candidate.CrafterId == legacyCrafterId.Value)
             ?.DisplayName;
     }
 

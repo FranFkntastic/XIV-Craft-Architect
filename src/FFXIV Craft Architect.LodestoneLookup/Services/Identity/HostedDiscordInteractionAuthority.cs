@@ -18,8 +18,7 @@ internal sealed class HostedDiscordInteractionAuthority(
     ProfileHostedTradeCompanyService companies,
     SqliteMembershipStore memberships,
     HostedCompanyCommissionService commissions,
-    SqliteDiscordNotificationStore discordContacts,
-    LegacyCrafterAccountResolver crafterAccounts) :
+    SqliteDiscordNotificationStore discordContacts) :
     IDiscordCanonicalInteractionAuthority
 {
     public async Task<DiscordParticipantAuthority?> ResolveAsync(
@@ -128,8 +127,8 @@ internal sealed class HostedDiscordInteractionAuthority(
                 Role: MembershipRole.Owner or MembershipRole.Operator
             };
         // The claim belongs to the account that made it, member or not. Account
-        // evidence is authoritative; legacy claims fall back to crafter bindings and the
-        // committed Discord claim contact.
+        // evidence is authoritative; older claims fall back to the account they name and
+        // the committed Discord claim contact.
         var contactMatches = activeGrant &&
             await IsClaimantAsync(link, target, claim!, cancellationToken);
         if (!isCompanyOperator && !contactMatches)
@@ -165,11 +164,7 @@ internal sealed class HostedDiscordInteractionAuthority(
                    evidence.ProfileId == link.ProfileId;
         }
 
-        return await crafterAccounts.IsClaimOwnedByAccountAsync(
-                   target.CompanyId,
-                   claim,
-                   link.ProfileId,
-                   cancellationToken) ||
+        return ClaimOwnership.IsOwnedBy(claim, link.ProfileId) ||
                await discordContacts.HasCommittedClaimContactAsync(
                    target.CompanyId,
                    target.CommissionId,

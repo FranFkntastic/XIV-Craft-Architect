@@ -139,13 +139,8 @@ public sealed partial class CompanyHubService
         var current = (await memberships.LoadCurrentForAccountAsync(account.ProfileId, cancellationToken))
             .GroupBy(item => item.CompanyId.Value)
             .ToDictionary(group => group.Key, group => group.First());
-        var boundCompanies = (await memberships.LoadCrafterBindingsForAccountAsync(
-                account.ProfileId,
-                cancellationToken))
-            .Select(binding => binding.CompanyId.Value)
-            .ToHashSet();
         // An account with an active character approval in a company is that company's
-        // freelancer. Crafter bindings remain only to find legacy claims the account owns.
+        // freelancer.
         var approvedCompanies = (await memberships.LoadActiveCharacterApprovalsForAccountAsync(
                 account.ProfileId,
                 cancellationToken))
@@ -164,16 +159,6 @@ public sealed partial class CompanyHubService
                     cancellationToken))
                 .GroupBy(item => item.CompanyId.Value)
                 .ToDictionary(group => group.Key, group => group.First());
-        // A legacy claim committed through this account's Discord user before the account
-        // existed has no lookup row and no binding yet. Its company stays in scope so
-        // committed Discord discovery in ResolveScopeAsync can bind and find it.
-        var contactCompanies = identity == null
-            ? new HashSet<Guid>()
-            : (await notifications.LoadClaimContactCompaniesAsync(
-                    identity.DiscordUserId,
-                    cancellationToken))
-                .Select(item => item.Value)
-                .ToHashSet();
 
         var canOperate = false;
         var companyRows = new List<(int Rank, CrafterHubCompanyResponse Row)>();
@@ -185,12 +170,10 @@ public sealed partial class CompanyHubService
             var companyGuid = company.Profile.Id;
             var isHost = company.HostProfileId == account.ProfileId;
             current.TryGetValue(companyGuid, out var membership);
-            var bound = boundCompanies.Contains(companyGuid);
             var approved = approvedCompanies.Contains(companyGuid);
-            var projected = projectedCompanies.Contains(companyGuid) ||
-                contactCompanies.Contains(companyGuid);
+            var projected = projectedCompanies.Contains(companyGuid);
             invitations.TryGetValue(companyGuid, out var invitation);
-            if (!isHost && membership == null && !bound && !approved && !projected && invitation == null)
+            if (!isHost && membership == null && !approved && !projected && invitation == null)
             {
                 continue;
             }
@@ -214,20 +197,16 @@ public sealed partial class CompanyHubService
             canOperate |= role is "owner" or "operator";
             var isMember = role != null;
 
-            var orders = isMember || bound || approved || projected
+            var orders = isMember || approved || projected
                 ? await LoadOrdersAsync(company, cancellationToken)
                 : [];
             var ownsAny = false;
             if (orders.Count > 0)
             {
-                var scope = await crafterAccounts.ResolveScopeAsync(
-                    companyId,
-                    account.ProfileId,
-                    cancellationToken);
                 foreach (var order in orders)
                 {
                     var claim = order.CompanyCommission?.ActiveClaim;
-                    if (!scope.Owns(claim))
+                    if (!ClaimOwnership.IsOwnedBy(claim, account.ProfileId))
                     {
                         continue;
                     }
@@ -552,10 +531,6 @@ public static class CrafterHubEndpoints
                             "invitation_predates_membership_decision",
                             "Your membership was denied or revoked after this invitation was issued. Ask a company administrator for a new invitation."),
                         statusCode: StatusCodes.Status403Forbidden),
-                    MembershipInvitationConsumptionStatus.BindingConflict => Results.Conflict(
-                        new MembershipErrorResponse(
-                            "invitation_history_conflict",
-                            "This crafter history was connected to another account before the invitation was accepted.")),
                     _ => Results.Json(
                         new MembershipErrorResponse(
                             "invitation_unavailable",

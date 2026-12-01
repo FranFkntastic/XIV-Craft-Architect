@@ -305,10 +305,8 @@ public sealed partial class CompanyHubService(
     SqliteProfileHostStore profiles,
     SqliteMembershipStore memberships,
     MembershipAccessResolver accessResolver,
-    LegacyCrafterAccountResolver crafterAccounts,
     ProfileHostChangeSignal changes,
     SqliteDiscordIdentityStore identities,
-    SqliteDiscordNotificationStore notifications,
     CommissionBriefOptions briefOptions,
     TimeProvider timeProvider)
 {
@@ -383,13 +381,9 @@ public sealed partial class CompanyHubService(
         if (account != null)
         {
             var companyId = new CompanyId(company.Profile.Id);
-            var crafterScope = await crafterAccounts.ResolveScopeAsync(
-                companyId,
-                account.ProfileId,
-                cancellationToken);
             foreach (var order in orders)
             {
-                if (crafterScope.Owns(order.CompanyCommission?.ActiveClaim))
+                if (ClaimOwnership.IsOwnedBy(order.CompanyCommission?.ActiveClaim, account.ProfileId))
                 {
                     assignments.Add(await ProjectAssignmentAsync(
                         order,
@@ -436,11 +430,7 @@ public sealed partial class CompanyHubService(
         var order = (await LoadOrdersAsync(company, cancellationToken))
             .SingleOrDefault(candidate => candidate.Id == commissionId);
         if (order == null ||
-            !await crafterAccounts.IsClaimOwnedByAccountAsync(
-                companyId,
-                order.CompanyCommission?.ActiveClaim,
-                account.ProfileId,
-                cancellationToken))
+            !ClaimOwnership.IsOwnedBy(order.CompanyCommission?.ActiveClaim, account.ProfileId))
         {
             return new(CompanyHubAttentionReadStatus.NotFound);
         }

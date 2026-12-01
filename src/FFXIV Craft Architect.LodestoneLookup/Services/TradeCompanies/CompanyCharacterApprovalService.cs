@@ -16,8 +16,8 @@ public sealed record CharacterApprovalConflictResponse(
 
 /// <summary>
 /// Turns a commissioner's identity confirmation into a standing character approval.
-/// Approvals, not crafter bindings, decide whether a later claim by the same account
-/// for the same character skips identity review.
+/// Approvals decide whether a later claim by the same account for the same character
+/// skips identity review.
 /// </summary>
 public sealed class CompanyCharacterApprovalService(
     SqliteMembershipStore memberships,

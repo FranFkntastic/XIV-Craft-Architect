@@ -429,13 +429,7 @@ public sealed class DiscordIdentityContractTests
                 companies,
                 memberships,
                 commissions,
-                notifications,
-                new LegacyCrafterAccountResolver(
-                    profiles,
-                    memberships,
-                    identities,
-                    notifications,
-                    NullLogger<LegacyCrafterAccountResolver>.Instance));
+                notifications);
             var linkedIdentity = await identities.LoadByDiscordUserAsync(DiscordUser);
             var authorized = await authority.ResolveAsync(
                 linkedIdentity!,
