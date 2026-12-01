@@ -208,7 +208,7 @@ public static class DiscordCommissionMessage
         {
             DiscordPublicationState.Open => "Open the canonical brief to claim",
             DiscordPublicationState.Assigned => string.IsNullOrWhiteSpace(brief.AssignmentLabel)
-                ? "Assigned by the operator"
+                ? "Assigned"
                 : brief.AssignmentLabel,
             DiscordPublicationState.Closed => "No longer accepting volunteers",
             DiscordPublicationState.Revoked => "This publication is no longer active",
