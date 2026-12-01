@@ -55,22 +55,6 @@
                                OnOpenRecord="OnOpenRecord"
                                OnChanged="OnChanged" />
 
-        @if (UnapprovedRecordIds.Count > 0)
-        {
-            <section class="workforce-drawer-section">
-                <h3>Connected history</h3>
-                @foreach (var recordId in UnapprovedRecordIds)
-                {
-                    <div class="workforce-list-row">
-                        <span>@RecordName(recordId)</span>
-                        <span class="workforce-row-actions">
-                            <button type="button" class="workforce-button is-small is-quiet" @onclick="() => OnOpenRecord.InvokeAsync(recordId)">Open</button>
-                        </span>
-                    </div>
-                }
-            </section>
-        }
-
         <section class="workforce-drawer-section">
             <h3>Current work</h3>
             <WorkforceOrderList Orders="Row.ActiveOrders" OnOpenOrder="OnOpenOrder" />
@@ -154,7 +138,6 @@
     [Parameter] public bool ApprovalsKnown { get; set; } = true;
     [Parameter] public Func<CompanyCharacterApprovalView, string?>? LocationFor { get; set; }
     [Parameter] public IReadOnlySet<Guid>? OpenableRecordIds { get; set; }
-    [Parameter] public IReadOnlyDictionary<Guid, string> RecordNames { get; set; } = new Dictionary<Guid, string>();
     [Parameter] public EventCallback OnClose { get; set; }
     [Parameter] public EventCallback OnChanged { get; set; }
     [Parameter] public EventCallback<Guid> OnOpenRecord { get; set; }
@@ -184,11 +167,6 @@
 
     private string RoleDraft => _roleDraft ?? Row?.Member?.Role ?? "crafter";
 
-    // Records folded in by a legacy binding rather than an approval.
-    private IReadOnlyList<Guid> UnapprovedRecordIds => Row == null
-        ? []
-        : Row.RecordIds.Where(recordId => Row.Approvals.All(approval => approval.CrafterId != recordId)).ToArray();
-
     protected override void OnParametersSet()
     {
         if (Row?.AccountProfileId != _rowAccountId)
@@ -203,8 +181,6 @@
     private static bool CanTransfer(CompanyMember member) => member.CanReceiveOwnership;
 
     private bool CanRevoke(CompanyMember member) => member.Role != "owner" || ViewerRole == "owner";
-
-    private string RecordName(Guid recordId) => RecordNames.TryGetValue(recordId, out var name) ? name : "Freelancer record";
 
     private static string FormatRole(string role) => role switch
     {

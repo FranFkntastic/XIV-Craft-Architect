@@ -527,34 +527,18 @@ public sealed partial class CompanyHubClient(
         return (await response.Content.ReadFromJsonAsync<CompanyOwnershipTransferReceipt>(JsonOptions, cancellationToken))!;
     }
 
-    public async Task<LegacyCrafterMigration> LoadLegacyCrafterMigrationAsync(
+    // Administrator-only: the company's crafter records an invitation can be issued for.
+    public async Task<IReadOnlyList<CompanyCrafterRecord>> LoadCrafterRecordsAsync(
         string companyId,
         CancellationToken cancellationToken = default)
     {
         using var response = await SendAsync(
             HttpMethod.Get,
-            $"trade/v1/companies/{Uri.EscapeDataString(companyId)}/legacy-crafter-migration",
+            $"trade/v1/companies/{Uri.EscapeDataString(companyId)}/crafter-records",
             null,
             cancellationToken);
         response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<LegacyCrafterMigration>(
-                   JsonOptions,
-                   cancellationToken)
-               ?? new LegacyCrafterMigration([], []);
-    }
-
-    // Readable by any active member; returns record ↔ account pairs only.
-    public async Task<IReadOnlyList<CompanyCrafterBinding>> LoadCrafterBindingsAsync(
-        string companyId,
-        CancellationToken cancellationToken = default)
-    {
-        using var response = await SendAsync(
-            HttpMethod.Get,
-            $"trade/v1/companies/{Uri.EscapeDataString(companyId)}/crafter-bindings",
-            null,
-            cancellationToken);
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<CompanyCrafterBinding[]>(
+        return await response.Content.ReadFromJsonAsync<CompanyCrafterRecord[]>(
                    JsonOptions,
                    cancellationToken)
                ?? [];
@@ -745,20 +729,11 @@ public sealed record CompanyMember(Guid AccountProfileId, string DisplayName, st
 public sealed record CompanyOwnershipTransferCounts(int CompanyProfiles, int Orders, int Crafters, int Publications, int PayrollDrafts, int LinkedPlans, int DeepArchivedOrders, int Collisions, int TargetOnlyObjects);
 public sealed record CompanyOwnershipTransferPreview(string CompanyId, Guid SourceProfileId, Guid TargetProfileId, string TargetDisplayName, string ScopeFingerprint, CompanyOwnershipTransferCounts Counts);
 public sealed record CompanyOwnershipTransferReceipt(Guid TransferId, Guid IdempotencyKey, string CompanyId, Guid SourceProfileId, Guid TargetProfileId, string PreviousOwnerDisposition, string ScopeFingerprint, CompanyOwnershipTransferCounts Counts, DateTimeOffset CommittedAtUtc, DateTimeOffset? MembershipProjectedAtUtc);
-public sealed record LegacyCrafterMigration(
-    IReadOnlyList<LegacyCrafterCandidate> LegacyCrafters,
-    IReadOnlyList<LegacyCrafterBinding> Bindings);
-public sealed record LegacyCrafterCandidate(
-    Guid LegacyCrafterId,
+public sealed record CompanyCrafterRecord(
+    Guid CrafterId,
     string DisplayName,
     string? WorldName,
     string? LodestoneCharacterId);
-public sealed record CompanyCrafterBinding(Guid LegacyCrafterId, Guid AccountProfileId);
-public sealed record LegacyCrafterBinding(
-    Guid LegacyCrafterId,
-    Guid AccountProfileId,
-    string Evidence,
-    DateTimeOffset CreatedAtUtc);
 
 public sealed class CompanyHubRequestException(
     HttpStatusCode statusCode,

@@ -453,7 +453,6 @@
                                    CompanyId="@_hostedCompanyId"
                                    ViewerRole="@(_hub?.Standing.Role ?? string.Empty)"
                                    Row="@(_drawer == WorkforceDrawerKind.Member ? _rows.FirstOrDefault(row => row.Key == _memberRowKey) : null)"
-                                   RecordNames="RecordNames"
                                    ApprovalsKnown="@(!ApprovalsUnavailable)"
                                    LocationFor="ApprovalLocation"
                                    OpenableRecordIds="RosterRecordIds"
@@ -547,10 +546,10 @@
         .Where(row => row.Relationship == CompanyWorkforceRelationship.Requested && row.Member != null)
         .ToArray();
 
-    // Contractor records can be invited even when a non-member account is already bound to
-    // them (a Discord claimant); only a member's own records are excluded.
-    private IReadOnlyList<LegacyCrafterCandidate> InvitableRecords => (_hosted?.Migration?.LegacyCrafters ?? [])
-        .Where(candidate => !_rows.Any(row => row.IsMemberSide && row.RecordIds.Contains(candidate.LegacyCrafterId)))
+    // Contractor records can be invited even when a non-member account holds their approval
+    // (a Discord claimant); only a member's own records are excluded.
+    private IReadOnlyList<CompanyCrafterRecord> InvitableRecords => (_hosted?.CrafterRecords ?? [])
+        .Where(candidate => !_rows.Any(row => row.IsMemberSide && row.RecordIds.Contains(candidate.CrafterId)))
         .OrderBy(candidate => candidate.DisplayName, StringComparer.OrdinalIgnoreCase)
         .ToArray();
 
@@ -559,9 +558,9 @@
         get
         {
             var names = new Dictionary<Guid, string>();
-            foreach (var candidate in _hosted?.Migration?.LegacyCrafters ?? [])
+            foreach (var candidate in _hosted?.CrafterRecords ?? [])
             {
-                names[candidate.LegacyCrafterId] = candidate.DisplayName;
+                names[candidate.CrafterId] = candidate.DisplayName;
             }
 
             foreach (var crafter in _crafters)
@@ -626,7 +625,7 @@
         else if (row.RecordIds.Count > 0 || row.Approvals.Count > 0)
         {
             var recordId = row.RecordIds.FirstOrDefault();
-            if (_isAdmin && row.Relationship == CompanyWorkforceRelationship.Contractor && row.RecordIds.Count > 0 && InvitableRecords.Any(candidate => candidate.LegacyCrafterId == recordId))
+            if (_isAdmin && row.Relationship == CompanyWorkforceRelationship.Contractor && row.RecordIds.Count > 0 && InvitableRecords.Any(candidate => candidate.CrafterId == recordId))
             {
                 <button type="button" class="workforce-button is-small is-blue" @onclick="() => OpenInvite(recordId)">Invite to join</button>
             }
@@ -985,7 +984,7 @@
                 "contractor records are read-only until the hub loads.");
         }
 
-        // Membership administration (requests, invitations, bindings) is Owner/Operator only;
+        // Membership administration (requests, invitations, crafter records) is Owner/Operator only;
         // crafter-role members would get 403s from every manager endpoint.
         var isAdmin = hub is { Kind: "hub", Standing.State: "active", Standing.Role: "owner" or "operator" };
         if (hub is not { Kind: "hub" })
@@ -995,26 +994,21 @@
 
         if (!isAdmin)
         {
-            // The member list comes from the hub roster; active members may also read the
-            // record/account pairs so a member's own contractor record folds into their row.
-            // On failure rows stay separate.
-            var memberBindings = hub.Standing?.State == "active"
-                ? await TryLoadAsync(companyId, "account bindings", () => CompanyHubs.LoadCrafterBindingsAsync(companyId))
-                : null;
+            // The member list comes from the hub roster.
             return new HostedLoad(
                 companyId,
                 hub,
                 isHosted,
                 false,
-                new CompanyWorkforceHostedFacts(HubRoster: hub.Roster ?? [], Bindings: memberBindings));
+                new CompanyWorkforceHostedFacts(HubRoster: hub.Roster ?? []));
         }
 
         var membersTask = TryLoadAsync(companyId, "members", () => CompanyHubs.LoadCompanyMembersAsync(companyId));
         var requestsTask = TryLoadAsync(companyId, "membership requests", () => CompanyHubs.LoadPendingMembershipsAsync(companyId));
         var invitationsTask = TryLoadAsync(companyId, "invitations", () => CompanyHubs.LoadMembershipInvitationsAsync(companyId));
-        var migrationTask = TryLoadAsync(companyId, "account bindings", () => CompanyHubs.LoadLegacyCrafterMigrationAsync(companyId));
+        var recordsTask = TryLoadAsync(companyId, "crafter records", () => CompanyHubs.LoadCrafterRecordsAsync(companyId));
         var approvalsTask = TryLoadAsync(companyId, "character approvals", () => CompanyHubs.LoadCharacterApprovalsAsync(companyId));
-        await Task.WhenAll(membersTask, requestsTask, invitationsTask, migrationTask, approvalsTask);
+        await Task.WhenAll(membersTask, requestsTask, invitationsTask, recordsTask, approvalsTask);
         return new HostedLoad(
             companyId,
             hub,
@@ -1025,7 +1019,7 @@
                 hub.Roster ?? [],
                 await requestsTask,
                 await invitationsTask,
-                await migrationTask,
+                await recordsTask,
                 Approvals: await approvalsTask));
     }
 
