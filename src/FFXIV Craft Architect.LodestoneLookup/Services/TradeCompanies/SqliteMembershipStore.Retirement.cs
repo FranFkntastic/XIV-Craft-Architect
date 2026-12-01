@@ -43,19 +43,6 @@ public sealed partial class SqliteMembershipStore
             await CountAsync(connection, "SELECT count(*) FROM company_character_approvals WHERE company_id = $companyId AND revoked_at_utc IS NULL;", id, cancellationToken));
     }
 
-    public async Task<bool> IsCompanyRetiredAsync(
-        CompanyId companyId,
-        CancellationToken cancellationToken = default)
-    {
-        await using var connection = await OpenAsync(cancellationToken);
-        await EnsureSchemaAsync(connection, cancellationToken);
-        return await CountAsync(
-            connection,
-            "SELECT count(*) FROM company_retirement_receipts WHERE company_id = $companyId;",
-            companyId.ToString(),
-            cancellationToken) > 0;
-    }
-
     // Closes every membership-side door into a retired company: memberships are
     // revoked, open invitations revoked, crafter bindings unbound, character approvals
     // revoked (kept as history), and the receipt recorded. Events are written so the audit trail explains each change.

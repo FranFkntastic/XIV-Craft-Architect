@@ -9,10 +9,8 @@ public enum ProfileHostProvisioningAction
     RotateKey,
     DisableProfile,
     ExportProfile,
-    ConsolidateCrafters,
     RetireCompanies,
-    RebuildClaimLookup,
-    BackfillCharacterApprovals
+    RebuildClaimLookup
 }
 
 public sealed record ProfileHostProvisioningCommand(
@@ -65,13 +63,6 @@ public sealed record ProfileHostProvisioningCommand(
                 new ProfileHostProvisioningCommand(ProfileHostProvisioningAction.DisableProfile, args[2], null),
             "export-profile" when args.Length == 3 =>
                 new ProfileHostProvisioningCommand(ProfileHostProvisioningAction.ExportProfile, args[2], null),
-            "consolidate-crafters" when args.Length == 2 ||
-                                        args.Length == 3 && args[2] == "--dry-run" =>
-                new ProfileHostProvisioningCommand(
-                    ProfileHostProvisioningAction.ConsolidateCrafters,
-                    null,
-                    null,
-                    DryRun: args.Length == 3),
             "rebuild-claim-lookup" when args.Length == 2 ||
                                         args.Length == 3 && args[2] == "--dry-run" =>
                 new ProfileHostProvisioningCommand(
@@ -90,18 +81,6 @@ public sealed record ProfileHostProvisioningCommand(
                     CompanyIds: args.Skip(2).Where(arg => arg != "--dry-run").ToArray()),
             "retire-company" => throw new InvalidOperationException(
                 "Usage: profile-host retire-company <company-id> [<company-id>...] [--dry-run]"),
-            // Dry run unless --apply is given: approvals are permanent once written.
-            "backfill-character-approvals" when args.Length == 2 ||
-                                                args.Length == 3 && args[2] == "--apply" =>
-                new ProfileHostProvisioningCommand(
-                    ProfileHostProvisioningAction.BackfillCharacterApprovals,
-                    null,
-                    null,
-                    DryRun: args.Length == 2),
-            "backfill-character-approvals" => throw new InvalidOperationException(
-                "Usage: profile-host backfill-character-approvals [--apply]"),
-            "consolidate-crafters" => throw new InvalidOperationException(
-                "Usage: profile-host consolidate-crafters [--dry-run]"),
             _ => null
         };
     }

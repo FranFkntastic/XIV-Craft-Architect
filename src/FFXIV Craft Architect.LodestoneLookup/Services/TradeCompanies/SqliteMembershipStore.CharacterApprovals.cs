@@ -17,8 +17,8 @@ public enum CharacterApprovalSource
 /// A commissioner's standing approval that one account is one exact Lodestone
 /// character in one company. It is independent of crafter account bindings and only
 /// an explicit revocation ends it. CrafterId points at the crafter record the
-/// approval was made for; it follows crafter merges and is repaired when the record
-/// is gone, but it never decides who is approved.
+/// approval was made for; it is repaired when the record is gone, but it never
+/// decides who is approved.
 /// </summary>
 public sealed record CompanyCharacterApproval(
     Guid ApprovalId,
@@ -424,41 +424,6 @@ public sealed partial class SqliteMembershipStore
         command.Parameters.AddWithValue("$from", fromCrafterId.ToString("D"));
         command.Parameters.AddWithValue("$to", toCrafterId.ToString("D"));
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
-    }
-
-    /// <summary>
-    /// Binding events recorded as "bound" with the given evidence kind, including
-    /// bindings that have since been replaced or removed.
-    /// </summary>
-    public async Task<IReadOnlyList<CrafterAccountBinding>> LoadCrafterBindingHistoryAsync(
-        CompanyId companyId,
-        CrafterAccountBindingEvidence evidence,
-        CancellationToken cancellationToken = default)
-    {
-        if (companyId.Value == Guid.Empty)
-        {
-            return [];
-        }
-
-        await using var connection = await OpenAsync(cancellationToken);
-        await EnsureSchemaAsync(connection, cancellationToken);
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT company_id, legacy_crafter_id, account_profile_id, evidence_kind,
-                   actor_profile_id, created_at_utc, created_at_utc
-            FROM company_crafter_account_binding_events
-            WHERE company_id = $companyId AND action = 'bound' AND evidence_kind = $evidenceKind
-            ORDER BY created_at_utc, event_id;
-            """;
-        command.Parameters.AddWithValue("$companyId", companyId.ToString());
-        command.Parameters.AddWithValue("$evidenceKind", ToStorage(evidence));
-        var events = new List<CrafterAccountBinding>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            events.Add(ReadCrafterBinding(reader));
-        }
-        return events;
     }
 
     public static string? NormalizeApprovalLodestoneId(string? value) =>
