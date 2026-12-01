@@ -371,7 +371,6 @@ public partial class TradeOrders
         if (refreshDetails)
         {
             _detailTitle = order.Title;
-            _detailCrafterId = order.AssignedCrafterId;
             _detailStatus = order.Status;
             _detailNotes = order.Notes;
         }
@@ -564,13 +563,11 @@ public partial class TradeOrders
             _detailTitle.Trim(),
             local.Title,
             StringComparison.Ordinal);
-        var crafterDirty = _detailCrafterId != local.AssignedCrafterId;
         var statusDirty = _detailStatus != local.Status;
         var notesDirty = !string.Equals(_detailNotes, local.Notes, StringComparison.Ordinal);
         var outputsDirty = HasSelectedOrderOutputChanges;
         var paymentDirty = _selectedOrderPaymentTermsDirty;
         var title = _detailTitle;
-        var crafterId = _detailCrafterId;
         var status = _detailStatus;
         var notes = _detailNotes;
         var outputEditors = _selectedOrderOutputEditors.ToList();
@@ -583,10 +580,6 @@ public partial class TradeOrders
         if (titleDirty)
         {
             _detailTitle = title;
-        }
-        if (crafterDirty)
-        {
-            _detailCrafterId = crafterId;
         }
         if (statusDirty)
         {

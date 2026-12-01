@@ -963,19 +963,6 @@ public partial class TradeOrders
         }
     }
 
-    private void AddHistoryIfAssignmentChanged(TradeOrder order, Guid? previousCrafterId, Guid? newCrafterId)
-    {
-        var crafterName = newCrafterId.HasValue
-            ? _crafters.FirstOrDefault(crafter => crafter.Id == newCrafterId.Value)?.DisplayName ?? "unknown crafter"
-            : null;
-        TradeOrderWorkflow.AppendAssignmentHistory(
-            order,
-            previousCrafterId,
-            newCrafterId,
-            crafterName,
-            DateTime.UtcNow);
-    }
-
     private static string FormatStatus(TradeOrderStatus status)
     {
         return status switch

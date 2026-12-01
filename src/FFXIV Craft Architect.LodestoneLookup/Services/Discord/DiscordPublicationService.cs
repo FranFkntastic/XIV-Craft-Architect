@@ -925,7 +925,13 @@ public sealed class DiscordPublicationService(
             return DiscordPublicationState.TestFixture;
         }
 
-        return order.AssignedCrafterId.HasValue
+        // A commission is assigned only through an active claim, the same signal the
+        // Discord card renders from. Orders without a company commission cannot be
+        // projected to Discord, so they keep the stored-crafter fallback.
+        var isAssigned = order.CompanyCommission is { } commission
+            ? commission.ActiveClaim != null
+            : order.AssignedCrafterId.HasValue;
+        return isAssigned
             ? DiscordPublicationState.Assigned
             : DiscordPublicationState.Open;
     }

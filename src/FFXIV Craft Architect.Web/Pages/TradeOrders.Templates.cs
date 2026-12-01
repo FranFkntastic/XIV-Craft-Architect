@@ -545,7 +545,6 @@ public partial class TradeOrders
 
         var draftResult = TradeOrderDraftFactory.CreateFromRequestedOutputs(new TradeRequestedOrderCreateRequest(
             companyProfile.Id,
-            null,
             spec.Title,
             spec.Outputs,
             AppState.SelectedDataCenter,
