@@ -944,6 +944,25 @@ public partial class TradeOrders
                 ? "Pending identity confirmation"
                 : FormatAssignedCrafter(order);
 
+    /// <summary>
+    /// Crafter label for any order, matching the center header. Company commissions read the
+    /// canonical claim from the hosted owner projection, so a stale local copy (or the retired
+    /// legacy assignment field) can never disagree with the header.
+    /// </summary>
+    private string FormatOrderCrafter(TradeOrder order)
+    {
+        var canonical = ResolveCanonicalCommissionOrder(order);
+        return canonical.CompanyCommission is { } commission
+            ? FormatCanonicalCommissionCrafter(canonical, commission)
+            : FormatAssignedCrafter(order);
+    }
+
+    private TradeOrder ResolveCanonicalCommissionOrder(TradeOrder order) =>
+        order.CompanyCommission != null &&
+        HostedOrders.Get(order.Id) is { Deleted: false, Order: not null } hosted
+            ? hosted.OwnerProjection?.Order ?? hosted.Order
+            : order;
+
     private static string FormatCanonicalCommissionClaimant(
         TradeCompanyCommission commission) =>
         commission.ClaimantCharacter is { } character
