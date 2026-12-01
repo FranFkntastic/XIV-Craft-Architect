@@ -205,7 +205,7 @@ builder.Services.AddSingleton(services =>
 builder.Services.AddSingleton<ProfileHostedTradeCompanyService>();
 builder.Services.AddSingleton<TradeCompanyAuthorization>();
 builder.Services.AddSingleton<MembershipAccessResolver>();
-builder.Services.AddSingleton<LegacyCrafterAccountResolver>();
+builder.Services.AddSingleton<CompanyCrafterDirectory>();
 builder.Services.AddSingleton<CompanyRetirementService>();
 builder.Services.AddSingleton<CompanyCharacterApprovalService>();
 builder.Services.AddSingleton<CompanyCrafterRecordService>();

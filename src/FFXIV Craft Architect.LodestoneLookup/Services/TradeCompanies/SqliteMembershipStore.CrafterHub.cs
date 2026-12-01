@@ -312,35 +312,6 @@ public sealed partial class SqliteMembershipStore
         await mark.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task<IReadOnlyList<CrafterAccountBinding>> LoadCrafterBindingsForAccountAsync(
-        Guid accountProfileId,
-        CancellationToken cancellationToken = default)
-    {
-        if (accountProfileId == Guid.Empty)
-        {
-            return [];
-        }
-
-        await using var connection = await OpenAsync(cancellationToken);
-        await EnsureSchemaAsync(connection, cancellationToken);
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT company_id, legacy_crafter_id, account_profile_id, evidence_kind,
-                   actor_profile_id, created_at_utc, updated_at_utc
-            FROM company_crafter_account_bindings
-            WHERE account_profile_id = $accountProfileId
-            ORDER BY company_id, created_at_utc, legacy_crafter_id;
-            """;
-        command.Parameters.AddWithValue("$accountProfileId", accountProfileId.ToString("D"));
-        var bindings = new List<CrafterAccountBinding>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            bindings.Add(ReadCrafterBinding(reader));
-        }
-        return bindings;
-    }
-
     /// <summary>
     /// Active invitations that the host delivered on Discord to this Discord user.
     /// </summary>

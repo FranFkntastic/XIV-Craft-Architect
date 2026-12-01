@@ -15,8 +15,7 @@ public enum CharacterApprovalSource
 
 /// <summary>
 /// A commissioner's standing approval that one account is one exact Lodestone
-/// character in one company. It is independent of crafter account bindings and only
-/// an explicit revocation ends it. CrafterId points at the crafter record the
+/// character in one company. Only an explicit revocation ends it. CrafterId points at the crafter record the
 /// approval was made for; it is repaired when the record is gone, but it never
 /// decides who is approved.
 /// </summary>

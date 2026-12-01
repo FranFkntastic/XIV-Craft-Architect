@@ -9,21 +9,21 @@ namespace FFXIV_Craft_Architect.ContractTests;
 
 /// <summary>
 /// An invitation DM carries a live membership link. It must only ever reach the Discord
-/// account the host verified for the invited crafter record; a wrong recipient hands the
-/// record's history to a stranger and cannot be recalled.
+/// account linked to the account holding the invited crafter record's active character
+/// approval; a wrong recipient hands the invitation to a stranger and cannot be recalled.
 /// </summary>
 public sealed class InvitationDiscordRecipientContractTests
 {
     private static readonly CompanyId CompanyId = new(Guid.Parse("11111111-1111-1111-1111-111111111111"));
-    private static readonly Guid BoundRecordId = Guid.Parse("33333333-3333-3333-3333-333333333333");
-    private static readonly Guid UnboundRecordId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+    private static readonly Guid ApprovedRecordId = Guid.Parse("33333333-3333-3333-3333-333333333333");
+    private static readonly Guid RevokedRecordId = Guid.Parse("44444444-4444-4444-4444-444444444444");
     private static readonly Guid ClaimantAccountId = Guid.Parse("55555555-5555-5555-5555-555555555555");
     private static readonly Guid UnrelatedAccountId = Guid.Parse("66666666-6666-6666-6666-666666666666");
     private const string ClaimantDiscordId = "100000000000000002";
     private const string UnrelatedDiscordId = "100000000000000007";
 
     [Fact]
-    public async Task InvitationDmGoesOnlyToTheDiscordAccountLinkedToTheBoundRecord()
+    public async Task InvitationDmGoesOnlyToTheDiscordAccountLinkedToTheApprovedRecord()
     {
         var path = Path.Combine(Path.GetTempPath(), $"craft-architect-invitation-dm-{Guid.NewGuid():N}.db");
         try
@@ -51,12 +51,28 @@ public sealed class InvitationDiscordRecipientContractTests
             Assert.Equal(
                 DiscordIdentityLinkResultStatus.Linked,
                 (await identities.LinkAsync(UnrelatedAccountId, UnrelatedDiscordId, "Unrelated", DateTimeOffset.UtcNow)).Status);
-            await memberships.BindCrafterAsync(
+            Assert.Equal(
+                CharacterApprovalMutationStatus.Applied,
+                (await memberships.RecordCharacterApprovalAsync(
+                    CompanyId,
+                    ClaimantAccountId,
+                    "10000001",
+                    ApprovedRecordId,
+                    "company-grant:test",
+                    CharacterApprovalSource.CommissionerConfirmation)).Status);
+            var revoked = await memberships.RecordCharacterApprovalAsync(
                 CompanyId,
-                BoundRecordId,
-                ClaimantAccountId,
-                CrafterAccountBindingEvidence.ConfirmedClaimReuse,
-                actorProfileId: null);
+                UnrelatedAccountId,
+                "10000002",
+                RevokedRecordId,
+                "company-grant:test",
+                CharacterApprovalSource.CommissionerConfirmation);
+            Assert.Equal(
+                CharacterApprovalMutationStatus.Applied,
+                (await memberships.RevokeCharacterApprovalAsync(
+                    CompanyId,
+                    revoked.Approval!.ApprovalId,
+                    "company-grant:test")).Status);
             var discord = new RecordingDmClient();
             var delivery = new MembershipInvitationDiscordDelivery(
                 memberships,
@@ -66,20 +82,21 @@ public sealed class InvitationDiscordRecipientContractTests
                 options,
                 NullLogger<MembershipInvitationDiscordDelivery>.Instance);
 
-            var bound = await memberships.IssueInvitationAsync(CompanyId, UnrelatedAccountId, BoundRecordId);
-            var sent = await delivery.DeliverAsync(bound, "Company", "Crafter");
+            var approved = await memberships.IssueInvitationAsync(CompanyId, UnrelatedAccountId, ApprovedRecordId);
+            var sent = await delivery.DeliverAsync(approved, "Company", "Crafter");
             Assert.Equal(MembershipInvitationDeliveryCodes.Sent, sent.Code);
             Assert.Equal([ClaimantDiscordId], discord.Recipients);
 
             // A second delivery of the same invitation never sends again.
-            Assert.Equal(MembershipInvitationDeliveryCodes.Sent, (await delivery.DeliverAsync(bound, "Company", "Crafter")).Code);
+            Assert.Equal(MembershipInvitationDeliveryCodes.Sent, (await delivery.DeliverAsync(approved, "Company", "Crafter")).Code);
             Assert.Equal([ClaimantDiscordId], discord.Recipients);
 
-            // No binding means no verified person: nothing is sent, not even to the issuer.
-            var unbound = await memberships.IssueInvitationAsync(CompanyId, UnrelatedAccountId, UnboundRecordId);
+            // No active approval means no verified person: nothing is sent, not to the
+            // revoked approval's account and not to the issuer.
+            var unapproved = await memberships.IssueInvitationAsync(CompanyId, UnrelatedAccountId, RevokedRecordId);
             Assert.Equal(
                 MembershipInvitationDeliveryCodes.NoRecipient,
-                (await delivery.DeliverAsync(unbound, "Company", "Other")).Code);
+                (await delivery.DeliverAsync(unapproved, "Company", "Other")).Code);
             var open = await memberships.IssueInvitationAsync(CompanyId, UnrelatedAccountId, null);
             Assert.Equal(
                 MembershipInvitationDeliveryCodes.NoRecipient,

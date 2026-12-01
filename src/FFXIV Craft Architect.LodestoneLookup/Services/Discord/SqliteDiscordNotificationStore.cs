@@ -680,39 +680,6 @@ public sealed class SqliteDiscordNotificationStore(DiscordCommissionOptions opti
         return await command.ExecuteScalarAsync(cancellationToken) as string;
     }
 
-    /// <summary>
-    /// Companies where this Discord user committed a claim contact. It only says where
-    /// committed Discord discovery may find the user's claims; canonical ownership decides.
-    /// </summary>
-    internal async Task<IReadOnlyList<CompanyId>> LoadClaimContactCompaniesAsync(
-        string discordUserId,
-        CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(discordUserId))
-        {
-            return [];
-        }
-
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT DISTINCT company_id
-            FROM discord_claim_contacts
-            WHERE discord_user_id = $discordUserId;
-            """;
-        command.Parameters.AddWithValue("$discordUserId", discordUserId);
-        var companies = new List<CompanyId>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            if (Guid.TryParse(reader.GetString(0), out var companyId) && companyId != Guid.Empty)
-            {
-                companies.Add(new CompanyId(companyId));
-            }
-        }
-        return companies;
-    }
-
     internal async Task<DiscordNotificationEnqueueResult> EnqueueMemberAsync(
         CompanyId companyId,
         Guid commissionId,

@@ -72,7 +72,7 @@ else
                 else
                 {
                     <h2>Join @_invitation.CompanyName</h2>
-                    <span>@(_invitation.LegacyCrafterName == null ? "This invitation adds you as a company crafter." : $"This invitation adds you as a company crafter and connects {_invitation.LegacyCrafterName}'s existing history.")</span>
+                    <span>@(_invitation.LegacyCrafterName == null ? "This invitation adds you as a company crafter." : $"This invitation adds you as a company crafter. It was sent for {_invitation.LegacyCrafterName}.")</span>
                     @if (!_signedIn)
                     {
                         <button class="button primary" type="button" @onclick="SignInAsync">Sign in with Discord to accept</button>

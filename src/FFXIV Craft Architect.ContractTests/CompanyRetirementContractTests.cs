@@ -73,7 +73,7 @@ public sealed class CompanyRetirementContractTests
             await PutAsync(profiles, host, PublicationCollection, livePublication,
                 JsonSerializer.Serialize(new TradeCompanyPublicationOwnership(live, Guid.NewGuid(), new CompanyRecordRevision(1)), WebJson));
             await memberships.IssueInvitationAsync(stale, Guid.Parse(host), staleCrafter);
-            await memberships.BindCrafterAsync(stale, staleCrafter, Guid.NewGuid(), CrafterAccountBindingEvidence.OperatorConfirmed, Guid.Parse(host));
+            await SeedCrafterBindingAsync(membershipOptions.DatabasePath, stale, staleCrafter, Guid.NewGuid(), Guid.Parse(host));
 
             // Another company's live order still points at the stale crafter: refuse, mutate nothing.
             var order = new TradeOrder
@@ -165,4 +165,30 @@ public sealed class CompanyRetirementContractTests
         (await profiles.LoadObjectsAsync(collection, includeDeleted: true, CancellationToken.None))
         .Single(item => item.Object.ObjectId == objectId)
         .Object.Deleted;
+
+    // Older hosts still hold crafter account binding rows; retirement must clear them.
+    private static async Task SeedCrafterBindingAsync(
+        string databasePath,
+        CompanyId companyId,
+        Guid crafterId,
+        Guid accountProfileId,
+        Guid actorProfileId)
+    {
+        await using var connection = new SqliteConnection($"Data Source={databasePath}");
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO company_crafter_account_bindings (
+                company_id, legacy_crafter_id, account_profile_id, evidence_kind,
+                actor_profile_id, created_at_utc, updated_at_utc)
+            VALUES ($companyId, $crafterId, $accountProfileId, 'operator_confirmed',
+                $actorProfileId, $now, $now);
+            """;
+        command.Parameters.AddWithValue("$companyId", companyId.ToString());
+        command.Parameters.AddWithValue("$crafterId", crafterId.ToString("D"));
+        command.Parameters.AddWithValue("$accountProfileId", accountProfileId.ToString("D"));
+        command.Parameters.AddWithValue("$actorProfileId", actorProfileId.ToString("D"));
+        command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
 }

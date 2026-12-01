@@ -105,7 +105,7 @@
     [Parameter] public bool Open { get; set; }
     [Parameter, EditorRequired] public string CompanyId { get; set; } = string.Empty;
     [Parameter] public Guid? PreselectedRecordId { get; set; }
-    [Parameter] public IReadOnlyList<LegacyCrafterCandidate> AvailableRecords { get; set; } = [];
+    [Parameter] public IReadOnlyList<CompanyCrafterRecord> AvailableRecords { get; set; } = [];
     [Parameter] public IReadOnlyList<CompanyMembershipInvitation> Invitations { get; set; } = [];
     [Parameter] public EventCallback OnClose { get; set; }
     [Parameter] public EventCallback OnChanged { get; set; }
@@ -127,7 +127,7 @@
         Invitations.Where(invitation => invitation.State == "active").ToArray();
 
     private string RecordName(Guid recordId) =>
-        AvailableRecords.FirstOrDefault(record => record.LegacyCrafterId == recordId) is { } record
+        AvailableRecords.FirstOrDefault(record => record.CrafterId == recordId) is { } record
             ? string.IsNullOrWhiteSpace(record.WorldName) ? record.DisplayName : $"{record.DisplayName} · {record.WorldName}"
             : "Freelancer";
 

@@ -38,7 +38,8 @@ public sealed record MembershipInvitationDeliveryResult(
 /// <summary>
 /// Sends a company membership invitation to the invited person as a Discord DM from the
 /// company's bot. The recipient is never chosen by the caller: it is the Discord account
-/// the host linked through OAuth to the account bound to the invitation's crafter record.
+/// the host linked through OAuth to the account holding the active character approval on
+/// the invitation's crafter record.
 /// </summary>
 public sealed class MembershipInvitationDiscordDelivery(
     SqliteMembershipStore memberships,
@@ -73,9 +74,14 @@ public sealed class MembershipInvitationDiscordDelivery(
         CancellationToken cancellationToken = default)
     {
         var recipients = new List<MembershipInvitationRecipient>();
-        foreach (var binding in await memberships.LoadCrafterBindingsAsync(companyId, cancellationToken))
+        var seen = new HashSet<Guid>();
+        foreach (var approval in await memberships.LoadActiveCharacterApprovalsAsync(companyId, cancellationToken))
         {
-            var recipient = await ResolveBindingRecipientAsync(binding, cancellationToken);
+            if (!seen.Add(approval.CrafterId))
+            {
+                continue;
+            }
+            var recipient = await ResolveApprovalRecipientAsync(approval, cancellationToken);
             if (recipient != null)
             {
                 recipients.Add(recipient);
@@ -94,23 +100,23 @@ public sealed class MembershipInvitationDiscordDelivery(
             return null;
         }
 
-        var binding = (await memberships.LoadCrafterBindingsAsync(companyId, cancellationToken))
-            .FirstOrDefault(item => item.LegacyCrafterId == legacyCrafterId.Value);
-        return binding == null
+        var approval = (await memberships.LoadActiveCharacterApprovalsAsync(companyId, cancellationToken))
+            .FirstOrDefault(item => item.CrafterId == legacyCrafterId.Value);
+        return approval == null
             ? null
-            : await ResolveBindingRecipientAsync(binding, cancellationToken);
+            : await ResolveApprovalRecipientAsync(approval, cancellationToken);
     }
 
-    private async Task<MembershipInvitationRecipient?> ResolveBindingRecipientAsync(
-        CrafterAccountBinding binding,
+    private async Task<MembershipInvitationRecipient?> ResolveApprovalRecipientAsync(
+        CompanyCharacterApproval approval,
         CancellationToken cancellationToken)
     {
-        var identity = await identities.LoadByProfileAsync(binding.AccountProfileId, cancellationToken);
+        var identity = await identities.LoadByProfileAsync(approval.AccountProfileId, cancellationToken);
         return identity == null || !DiscordIdentityValue.IsSnowflake(identity.DiscordUserId)
             ? null
             : new MembershipInvitationRecipient(
-                binding.LegacyCrafterId,
-                binding.AccountProfileId,
+                approval.CrafterId,
+                approval.AccountProfileId,
                 identity.DiscordUserId,
                 string.IsNullOrWhiteSpace(identity.DisplayNameSnapshot)
                     ? "Discord account"

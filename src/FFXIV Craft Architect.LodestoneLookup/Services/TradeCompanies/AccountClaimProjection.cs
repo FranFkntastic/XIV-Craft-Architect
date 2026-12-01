@@ -1,6 +1,4 @@
 using FFXIV_Craft_Architect.Core.Models;
-using FFXIV_Craft_Architect.LodestoneLookup.Services.Discord;
-using FFXIV_Craft_Architect.LodestoneLookup.Services.Identity;
 using FFXIV_Craft_Architect.LodestoneLookup.Services.ProfileHosting;
 
 namespace FFXIV_Craft_Architect.LodestoneLookup.Services.TradeCompanies;
@@ -32,9 +30,6 @@ public sealed class AccountClaimProjectionService(
     SqliteMembershipStore memberships,
     SqliteProfileHostStore profiles,
     CompanyHubService hubs,
-    LegacyCrafterAccountResolver crafterAccounts,
-    SqliteDiscordIdentityStore identities,
-    SqliteDiscordNotificationStore notifications,
     ILogger<AccountClaimProjectionService> logger)
 {
     /// <summary>
@@ -42,8 +37,9 @@ public sealed class AccountClaimProjectionService(
     /// lookup on start.
     /// 2: legacy claims resolve through their committed Discord claim contact.
     /// 3: each commission records the canonical revision it was projected at.
+    /// 4: owners come only from account evidence or the account a claim names directly.
     /// </summary>
-    public const int ProjectionVersion = 3;
+    public const int ProjectionVersion = 4;
 
     public async Task ProjectAsync(
         CompanyId companyId,
@@ -53,7 +49,7 @@ public sealed class AccountClaimProjectionService(
         var claim = order.CompanyCommission?.ActiveClaim;
         var owners = claim == null
             ? []
-            : (await ResolveOwnersAsync(companyId, order.Id, claim, null, cancellationToken))
+            : (await ResolveOwnersAsync(claim, cancellationToken))
                 .Select(account => new AccountCommissionClaimOwner(
                     account,
                     claim.ClaimId,
@@ -91,7 +87,6 @@ public sealed class AccountClaimProjectionService(
         var activeClaims = 0;
         foreach (var company in directory)
         {
-            var context = new CompanyOwnerContext();
             foreach (var order in company.Orders)
             {
                 if (order.CompanyCommission != null)
@@ -104,12 +99,7 @@ public sealed class AccountClaimProjectionService(
                     continue;
                 }
                 activeClaims++;
-                foreach (var account in await ResolveOwnersAsync(
-                             company.CompanyId,
-                             order.Id,
-                             claim,
-                             context,
-                             cancellationToken))
+                foreach (var account in await ResolveOwnersAsync(claim, cancellationToken))
                 {
                     expected.Add(new AccountCommissionClaim(
                         account,
@@ -156,18 +146,11 @@ public sealed class AccountClaimProjectionService(
             skipped);
     }
 
-    // Mirrors LegacyCrafterAccountResolver ownership: committed account evidence is
-    // authoritative; claims without it belong to the account their crafter is bound to
-    // with history-authorizing evidence, or to an account directly assigned as crafter.
-    // A legacy claim whose crafter has no binding yet is resolved the way committed
-    // Discord discovery would bind it (its committed Discord claim contact → that
-    // Discord user's linked account), so it is findable before the owner's first read.
-    // The canonical check on read still decides access.
+    // Mirrors ClaimOwnership: committed account evidence is authoritative; a claim without
+    // it belongs to an account it names directly as crafter or claimant character. The
+    // canonical check on read still decides access.
     private async Task<IReadOnlyList<Guid>> ResolveOwnersAsync(
-        CompanyId companyId,
-        Guid commissionId,
         CompanyCommissionClaim claim,
-        CompanyOwnerContext? context,
         CancellationToken cancellationToken)
     {
         if (claim.AccountEvidence is { } evidence)
@@ -175,109 +158,18 @@ public sealed class AccountClaimProjectionService(
             return evidence.ProfileId == Guid.Empty ? [] : [evidence.ProfileId];
         }
 
-        var crafterIds = new[] { claim.CrafterId, claim.ClaimantCharacterId }
-            .Where(id => id is { } value && value != Guid.Empty)
-            .Select(id => id!.Value)
-            .Distinct()
-            .ToArray();
-        if (crafterIds.Length == 0)
+        var owners = new List<Guid>();
+        foreach (var accountId in new[] { claim.CrafterId, claim.ClaimantCharacterId }
+                     .Where(id => id is { } value && value != Guid.Empty)
+                     .Select(id => id!.Value)
+                     .Distinct())
         {
-            return [];
-        }
-
-        context ??= new CompanyOwnerContext();
-        var owners = new HashSet<Guid>();
-        IReadOnlyList<CrafterAccountBinding>? bindings = null;
-        try
-        {
-            bindings = context.Bindings ??= await memberships.LoadCrafterBindingsAsync(
-                companyId,
-                cancellationToken);
-            owners.UnionWith(bindings
-                .Where(binding => crafterIds.Contains(binding.LegacyCrafterId) &&
-                    LegacyCrafterAccountResolver.AuthorizesLegacyClaims(binding.Evidence))
-                .Select(binding => binding.AccountProfileId));
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            logger.LogWarning(
-                exception,
-                "Crafter bindings for company {CompanyId} were unavailable while projecting legacy claim {ClaimId}.",
-                companyId,
-                claim.ClaimId);
-        }
-        foreach (var crafterId in crafterIds)
-        {
-            if (await profiles.LoadProfileAsync(crafterId.ToString("D"), cancellationToken) != null)
+            if (await profiles.LoadProfileAsync(accountId.ToString("D"), cancellationToken) != null)
             {
-                owners.Add(crafterId);
+                owners.Add(accountId);
             }
         }
-        if (bindings != null)
-        {
-            owners.UnionWith(await ResolveDiscordClaimOwnerAsync(
-                companyId,
-                commissionId,
-                claim,
-                crafterIds,
-                bindings,
-                context,
-                cancellationToken));
-        }
-        return owners.ToArray();
-    }
-
-    // Discovery binds a company crafter to the claim's committed Discord contact when the
-    // crafter is unbound or only carries a reuse binding; resolve the same account here.
-    private async Task<IReadOnlyList<Guid>> ResolveDiscordClaimOwnerAsync(
-        CompanyId companyId,
-        Guid commissionId,
-        CompanyCommissionClaim claim,
-        IReadOnlyList<Guid> crafterIds,
-        IReadOnlyList<CrafterAccountBinding> bindings,
-        CompanyOwnerContext context,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            context.Candidates ??= (await crafterAccounts.LoadCandidatesAsync(companyId, cancellationToken))
-                .Select(candidate => candidate.LegacyCrafterId)
-                .ToHashSet();
-            var bindable = crafterIds.Any(crafterId =>
-                context.Candidates.Contains(crafterId) &&
-                bindings.FirstOrDefault(binding => binding.LegacyCrafterId == crafterId)
-                    is null or { Evidence: CrafterAccountBindingEvidence.ConfirmedClaimReuse });
-            if (!bindable)
-            {
-                return [];
-            }
-            var discordUserId = await notifications.LoadCommittedClaimContactDiscordUserIdAsync(
-                companyId,
-                commissionId,
-                claim.ClaimId,
-                cancellationToken);
-            if (string.IsNullOrWhiteSpace(discordUserId))
-            {
-                return [];
-            }
-            var identity = await identities.LoadByDiscordUserAsync(discordUserId, cancellationToken);
-            return identity == null || identity.ProfileId == Guid.Empty ? [] : [identity.ProfileId];
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            logger.LogWarning(
-                exception,
-                "Discord claim contact for company {CompanyId} claim {ClaimId} was unavailable while projecting its owner.",
-                companyId,
-                claim.ClaimId);
-            return [];
-        }
-    }
-
-    private sealed class CompanyOwnerContext
-    {
-        public IReadOnlyList<CrafterAccountBinding>? Bindings { get; set; }
-        public HashSet<Guid>? Candidates { get; set; }
+        return owners;
     }
 
     private static (Guid, Guid, Guid, Guid) Key(AccountCommissionClaim item) =>

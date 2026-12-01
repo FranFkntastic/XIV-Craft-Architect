@@ -38,8 +38,7 @@ public sealed record CompanyWorkforceHostedFacts(
     IReadOnlyList<CompanyHubRosterMember>? HubRoster = null,
     IReadOnlyList<CompanyMembership>? Requests = null,
     IReadOnlyList<CompanyMembershipInvitation>? Invitations = null,
-    LegacyCrafterMigration? Migration = null,
-    IReadOnlyList<CompanyCrafterBinding>? Bindings = null,
+    IReadOnlyList<CompanyCrafterRecord>? CrafterRecords = null,
     IReadOnlyList<CompanyCharacterApprovalView>? Approvals = null);
 
 public sealed record CompanyWorkforceRow(
@@ -85,10 +84,10 @@ public sealed record CompanyWorkforceRow(
 }
 
 /// <summary>
-/// Projects memberships, character approvals, company crafter records, account bindings and
-/// invitations into one row per person. A person is an account that is a member/requester or
-/// holds an active character approval; every crafter record their approvals (and, for members,
-/// their bindings) point at folds into that one row. Each crafter record belongs to at most one row.
+/// Projects memberships, character approvals, company crafter records and invitations into one
+/// row per person. A person is an account that is a member/requester or holds an active
+/// character approval; every crafter record their approvals point at folds into that one row.
+/// Each crafter record belongs to at most one row.
 /// </summary>
 public static class CompanyWorkforceProjection
 {
@@ -98,13 +97,7 @@ public static class CompanyWorkforceProjection
         CompanyWorkforceHostedFacts? hosted)
     {
         hosted ??= new CompanyWorkforceHostedFacts();
-        // Administrators read bindings from the migration view; members get the narrow pair list.
-        var bindings = hosted.Migration?.Bindings
-                           .Select(item => new CompanyCrafterBinding(item.LegacyCrafterId, item.AccountProfileId))
-                           .ToArray()
-                       ?? hosted.Bindings
-                       ?? [];
-        var candidates = hosted.Migration?.LegacyCrafters ?? [];
+        var candidates = hosted.CrafterRecords ?? [];
         var requests = hosted.Requests ?? [];
         var activeInvitations = (hosted.Invitations ?? [])
             .Where(invitation => invitation.State == "active")
@@ -113,7 +106,7 @@ public static class CompanyWorkforceProjection
             .GroupBy(crafter => crafter.Id)
             .ToDictionary(group => group.Key, group => group.First());
         var candidatesById = candidates
-            .GroupBy(candidate => candidate.LegacyCrafterId)
+            .GroupBy(candidate => candidate.CrafterId)
             .ToDictionary(group => group.Key, group => group.First());
         var approvalsKnown = hosted.Approvals != null;
         var approvals = (hosted.Approvals ?? [])
@@ -144,7 +137,6 @@ public static class CompanyWorkforceProjection
                 .Where(accountId => !memberIds.Contains(accountId))
                 .Select(accountId => new WorkforcePerson(accountId, null, null, null, null)))
             .ToArray();
-        var personIds = people.Select(person => person.AccountProfileId).ToHashSet();
 
         var rows = new List<CompanyWorkforceRow>();
         var consumedRecords = new HashSet<Guid>();
@@ -162,16 +154,10 @@ public static class CompanyWorkforceProjection
                 ? personApprovals
                 : personApprovals.Where(approval => approval != main).Prepend(main).ToArray();
 
-            // Approved records first (main character first); members also keep their bound records.
+            // Approved records, main character first.
             var recordIds = orderedApprovals
                 .Select(approval => approval.CrafterId)
                 .Where(recordId => approvalOwnerByRecord[recordId] == accountId)
-                .Concat(person.State == null
-                    ? []
-                    : bindings
-                        .Where(binding => binding.AccountProfileId == accountId &&
-                                          (!approvalOwnerByRecord.TryGetValue(binding.LegacyCrafterId, out var owner) || owner == accountId))
-                        .Select(binding => binding.LegacyCrafterId))
                 .Distinct()
                 .ToArray();
             consumedRecords.UnionWith(recordIds);
@@ -237,11 +223,6 @@ public static class CompanyWorkforceProjection
             .Where(id => !consumedRecords.Contains(id))
             .Distinct()
             .ToArray();
-        // Orders assigned to an account bound to a residual record (e.g. a former member) stay
-        // that record's history unless the account is a person row; each account counts once.
-        var residualBindings = bindings
-            .Where(binding => !personIds.Contains(binding.AccountProfileId) && !consumedRecords.Contains(binding.LegacyCrafterId))
-            .ToArray();
         foreach (var recordId in residualIds)
         {
             recordsById.TryGetValue(recordId, out var record);
@@ -253,7 +234,7 @@ public static class CompanyWorkforceProjection
                 : approvalsKnown
                     ? (CompanyWorkforceRelationship.NoAccount, CompanyWorkforceAccess.None)
                     : (CompanyWorkforceRelationship.Contractor, CompanyWorkforceAccess.None);
-            var assignmentIds = AssignmentIdsForRecord(recordId, residualBindings);
+            var assignmentIds = new HashSet<Guid> { recordId };
             rows.Add(new CompanyWorkforceRow(
                 $"record:{recordId:N}",
                 record?.DisplayName ?? candidate?.DisplayName ?? "Unnamed freelancer",
@@ -275,25 +256,6 @@ public static class CompanyWorkforceProjection
             .ThenBy(row => row.Relationship)
             .ThenBy(row => row.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToArray();
-    }
-
-    /// <summary>
-    /// Assignee ids whose orders belong to a crafter record: the record itself plus each bound
-    /// account whose canonical record (lowest record id among its bindings) it is, so an account
-    /// bound to several records never has its orders counted more than once.
-    /// </summary>
-    private static IReadOnlySet<Guid> AssignmentIdsForRecord(Guid recordId, IReadOnlyList<CompanyCrafterBinding> bindings)
-    {
-        var ids = new HashSet<Guid> { recordId };
-        foreach (var account in bindings.GroupBy(binding => binding.AccountProfileId))
-        {
-            if (account.Min(binding => binding.LegacyCrafterId) == recordId)
-            {
-                ids.Add(account.Key);
-            }
-        }
-
-        return ids;
     }
 
     public static string FormatLocation(string? world, string? dataCenter)

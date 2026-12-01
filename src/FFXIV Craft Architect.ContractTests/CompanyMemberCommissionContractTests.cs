@@ -275,42 +275,36 @@ public sealed class CompanyMemberCommissionContractTests
         Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
     }
 
+    // Wrong-account access: a claim without account evidence belongs only to the account
+    // it names. An approval for the same character elsewhere must not open it.
     [Fact]
-    public async Task LegacyClaimParticipantAccessHonorsOnlyThisCompanysCrafterBinding()
+    public async Task LegacyClaimParticipantAccessGoesOnlyToTheNamedAccount()
     {
         await using var fixture = await MemberCommissionFixture.CreateAsync();
         var member = await fixture.AddActiveMemberAsync("Legacy claimant");
         var returning = await fixture.CreateAccountAsync("Returning contractor");
         using var claimed = await fixture.ClaimAsync(member);
         claimed.EnsureSuccessStatusCode();
-        var legacyCrafterId = await fixture.ConvertClaimToLegacyCrafterAsync(
-            removeAccountEvidence: true);
+        var claim = await fixture.RemoveClaimAccountEvidenceAsync(member.ProfileId);
         Assert.Equal(
-            CrafterAccountBindingMutationStatus.Applied,
-            (await fixture.Memberships.BindCrafterAsync(
+            CharacterApprovalMutationStatus.Applied,
+            (await fixture.Memberships.RecordCharacterApprovalAsync(
                 new CompanyId(Guid.NewGuid()),
-                legacyCrafterId,
                 returning.ProfileId,
-                CrafterAccountBindingEvidence.OperatorConfirmed,
-                Guid.NewGuid())).Status);
+                MemberCommissionFixture.ClaimLodestoneId,
+                claim.ClaimantCharacterId ?? member.ProfileId,
+                "company-grant:other",
+                CharacterApprovalSource.CommissionerConfirmation)).Status);
 
-        using var crossCompany = await fixture.InstallParticipantAccessAsync(
+        using var otherAccount = await fixture.InstallParticipantAccessAsync(
             returning,
             new string('x', 43));
-        Assert.Equal(
-            CrafterAccountBindingMutationStatus.Applied,
-            (await fixture.Memberships.BindCrafterAsync(
-                new CompanyId(fixture.Company.Id),
-                legacyCrafterId,
-                returning.ProfileId,
-                CrafterAccountBindingEvidence.OperatorConfirmed,
-                fixture.Owner.ProfileId)).Status);
-        using var sameCompany = await fixture.InstallParticipantAccessAsync(
-            returning,
+        using var namedAccount = await fixture.InstallParticipantAccessAsync(
+            member,
             new string('y', 43));
 
-        Assert.Equal(HttpStatusCode.Forbidden, crossCompany.StatusCode);
-        Assert.True(sameCompany.IsSuccessStatusCode, await sameCompany.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.Forbidden, otherAccount.StatusCode);
+        Assert.True(namedAccount.IsSuccessStatusCode, await namedAccount.Content.ReadAsStringAsync());
     }
 
     [Fact]
@@ -593,46 +587,6 @@ public sealed class CompanyMemberCommissionContractTests
     /// An older client re-sending create-draft for an order the company has already assigned
     /// must not silently turn that in-work record back into an unassigned commission draft.
     /// </summary>
-    // Production regression: a commissioner approved a crafter once, then the discovery
-    // pass and an operator replaced the crafter's binding with "stronger" evidence, and
-    // every later claim silently went back to identity review.
-    [Fact]
-    public async Task CharacterApprovalSurvivesStrongerBindingWrites()
-    {
-        await using var fixture = await MemberCommissionFixture.CreateAsync();
-        var claimant = await fixture.CreateAccountAsync("Approved crafter");
-        var crafterId = await fixture.PutCompanyCrafterAsync(MemberCommissionFixture.ClaimLodestoneId);
-        await fixture.ClaimAndConfirmThenRejectAsync(claimant, crafterId);
-
-        var companyId = new CompanyId(fixture.Company.Id);
-        Assert.Equal(
-            CrafterAccountBindingMutationStatus.Applied,
-            (await fixture.Memberships.BindCrafterAsync(
-                companyId,
-                crafterId,
-                claimant.ProfileId,
-                CrafterAccountBindingEvidence.CommittedDiscordClaim,
-                actorProfileId: null)).Status);
-        await fixture.Memberships.BindCrafterAsync(
-            companyId,
-            crafterId,
-            claimant.ProfileId,
-            CrafterAccountBindingEvidence.OperatorConfirmed,
-            fixture.Owner.ProfileId);
-        Assert.NotEqual(
-            CrafterAccountBindingEvidence.ConfirmedClaimReuse,
-            (await fixture.Memberships.LoadCrafterBindingsAsync(companyId))
-                .Single(item => item.LegacyCrafterId == crafterId).Evidence);
-
-        using var again = await fixture.ClaimPortableAsync(
-            (await fixture.IssueCurrentClaimCapabilityAsync()).PlaintextToken,
-            claimant);
-        Assert.True(again.IsSuccessStatusCode, await again.Content.ReadAsStringAsync());
-        var commission = (await fixture.LoadCanonicalOrderAsync()).CompanyCommission!;
-        Assert.Equal(CompanyCommissionClearanceState.Satisfied, commission.Gates.Identity.State);
-        Assert.Equal(crafterId, commission.ActiveClaim!.CrafterId);
-    }
-
     // Impersonation: anyone can type another person's public Lodestone ID. Such a claim
     // must be reviewed like a stranger's, never sit on the approved person's crafter
     // record, and never be confirmable as that character.
@@ -1326,26 +1280,10 @@ public sealed class CompanyMemberCommissionContractTests
             .Where(crafter => crafter.LodestoneCharacterId == lodestoneCharacterId)
             .ToArray();
 
-        public async Task<Guid> ConvertClaimToLegacyCrafterAsync(
-            bool removeAccountEvidence = false)
+        // Rewrites the active claim in the form older member claims were stored in: no
+        // account evidence, the member's account named directly as the crafter.
+        public async Task<CompanyCommissionClaim> RemoveClaimAccountEvidenceAsync(Guid namedAccountId)
         {
-            var legacyCrafter = new TradeCrafterProfile
-            {
-                Id = Guid.NewGuid(),
-                CompanyProfileId = Company.Id,
-                DisplayName = "Returning crafter legacy record",
-                WorldName = "Siren",
-                LodestoneCharacterId = "49131404"
-            };
-            var crafterPut = await Profiles.PutObjectAsync(
-                Owner.ProfileId.ToString("D"),
-                ProfileSyncCollections.TradeCrafters,
-                legacyCrafter.Id.ToString("D"),
-                JsonSerializer.Serialize(legacyCrafter, JsonOptions),
-                expectedRevision: 0,
-                ct: CancellationToken.None);
-            Assert.True(crafterPut.Success);
-
             var envelope = await Profiles.LoadObjectAsync(
                 Owner.ProfileId.ToString("D"),
                 ProfileSyncCollections.TradeOrders,
@@ -1354,17 +1292,13 @@ public sealed class CompanyMemberCommissionContractTests
             var order = JsonSerializer.Deserialize<TradeOrder>(
                 envelope!.PayloadJson,
                 JsonOptions)!;
-            order.AssignedCrafterId = legacyCrafter.Id;
-            order.CompanyCommission = order.CompanyCommission! with
+            var claim = order.CompanyCommission!.ActiveClaim! with
             {
-                ActiveClaim = order.CompanyCommission.ActiveClaim! with
-                {
-                    CrafterId = legacyCrafter.Id,
-                    AccountEvidence = removeAccountEvidence
-                        ? null
-                        : order.CompanyCommission.ActiveClaim.AccountEvidence
-                }
+                CrafterId = namedAccountId,
+                AccountEvidence = null
             };
+            order.AssignedCrafterId = namedAccountId;
+            order.CompanyCommission = order.CompanyCommission with { ActiveClaim = claim };
             var orderPut = await Profiles.PutObjectAsync(
                 Owner.ProfileId.ToString("D"),
                 ProfileSyncCollections.TradeOrders,
@@ -1373,7 +1307,7 @@ public sealed class CompanyMemberCommissionContractTests
                 expectedRevision: envelope.Revision,
                 ct: CancellationToken.None);
             Assert.True(orderPut.Success);
-            return legacyCrafter.Id;
+            return claim;
         }
 
         public Task<HttpResponseMessage> LoadOwnerCommissionAsync(Account account)

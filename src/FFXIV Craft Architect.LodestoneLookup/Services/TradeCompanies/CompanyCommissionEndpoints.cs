@@ -166,7 +166,7 @@ public static class CompanyCommissionEndpoints
                 HostedCompanyCommissionService commissions,
                 DiscordClaimContactCommitter claimContacts,
                 SqliteDiscordIdentityStore identities,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 CancellationToken cancellationToken) =>
             {
                 var account = await accessResolver.ResolveAccountAsync(request, cancellationToken);
@@ -251,7 +251,7 @@ public static class CompanyCommissionEndpoints
                     parsedCompanyId,
                     account.ProfileId,
                     character.LodestoneCharacterId,
-                    crafterAccounts,
+                    crafterDirectory,
                     memberships,
                     cancellationToken);
                 var command = BindClaimToAccount(
@@ -414,7 +414,6 @@ public static class CompanyCommissionEndpoints
                 ProfileHostedTradeCompanyService companyService,
                 HostedCompanyCommissionService commissions,
                 SqliteCompanyCommissionCapabilityStore capabilities,
-                LegacyCrafterAccountResolver crafterAccounts,
                 CompanyCharacterApprovalService characterApprovals,
                 CompanyCrafterRecordService crafterRecords,
                 TimeProvider timeProvider,
@@ -623,15 +622,6 @@ public static class CompanyCommissionEndpoints
                     TimeSpan.FromSeconds(15));
                 var committedCancellationToken = committedWork.Token;
                 var now = timeProvider.GetUtcNow().UtcDateTime;
-                if (command is ConfirmCompanyCommissionIdentityCommand)
-                {
-                    // The approval was recorded before the commit. Bindings still serve
-                    // other readers; they no longer clear identity.
-                    await crafterAccounts.BindConfirmedClaimCrafterAsync(
-                        canonical.CompanyId,
-                        canonical.ActiveClaim,
-                        committedCancellationToken);
-                }
                 if (command is ResetCompanyCommissionParticipantRecoveryCommand)
                 {
                     var recovery = canonical.RecoveryGrant
@@ -750,7 +740,7 @@ public static class CompanyCommissionEndpoints
                  MembershipAccessResolver accessResolver,
                  ProfileHostedTradeCompanyService companyService,
                  SqliteMembershipStore memberships,
-                 LegacyCrafterAccountResolver crafterAccounts,
+                 CompanyCrafterDirectory crafterDirectory,
                  CompanyHubService hubs,
                  TimeProvider timeProvider,
                 CancellationToken cancellationToken) =>
@@ -794,7 +784,7 @@ public static class CompanyCommissionEndpoints
                             companyService,
                             hubs,
                             memberships,
-                            crafterAccounts,
+                            crafterDirectory,
                             identities,
                             claimContacts,
                             capabilities,
@@ -811,7 +801,6 @@ public static class CompanyCommissionEndpoints
                         accessResolver,
                         companyService,
                         memberships,
-                        crafterAccounts,
                         commissions,
                         cancellationToken);
                 }
@@ -913,7 +902,7 @@ public static class CompanyCommissionEndpoints
                         recordedRetry,
                         recordedClaim,
                         capability.CompanyId,
-                        crafterAccounts,
+                        crafterDirectory,
                         memberships,
                         cancellationToken);
                 }
@@ -927,7 +916,7 @@ public static class CompanyCommissionEndpoints
                             capability.CompanyId,
                             claimAccount.ProfileId,
                             claim.ClaimantCharacter?.LodestoneCharacterId,
-                            crafterAccounts,
+                            crafterDirectory,
                             memberships,
                             cancellationToken);
                     command = BindClaimToAccount(
@@ -1036,7 +1025,6 @@ public static class CompanyCommissionEndpoints
                 HttpRequest request,
                 MembershipAccessResolver accessResolver,
                 ProfileHostedTradeCompanyService companyService,
-                LegacyCrafterAccountResolver crafterAccounts,
                 SqliteCompanyCommissionCapabilityStore capabilities,
                 HostedCompanyCommissionService commissions,
                 TimeProvider timeProvider,
@@ -1093,11 +1081,7 @@ public static class CompanyCommissionEndpoints
                     order.Status == TradeOrderStatus.Canceled ||
                     commission.PublicMetadata.ViewState !=
                         CompanyCommissionPublicViewState.Published ||
-                    !await crafterAccounts.IsClaimOwnedByAccountAsync(
-                        ownership.CompanyId,
-                        activeClaim,
-                        account.ProfileId,
-                        cancellationToken))
+                    !ClaimOwnership.IsOwnedBy(activeClaim, account.ProfileId))
                 {
                     return ParticipantAccessDenied();
                 }
@@ -1177,7 +1161,7 @@ public static class CompanyCommissionEndpoints
                 MembershipAccessResolver accessResolver,
                 ProfileHostedTradeCompanyService companyService,
                 SqliteMembershipStore memberships,
-                LegacyCrafterAccountResolver crafterAccounts,
+                CompanyCrafterDirectory crafterDirectory,
                 CancellationToken cancellationToken) =>
             {
                 if (string.IsNullOrWhiteSpace(publicId) ||
@@ -1210,7 +1194,7 @@ public static class CompanyCommissionEndpoints
                 {
                     return Results.Ok(new CompanyCommissionApprovedCharactersResponse([]));
                 }
-                var crafters = await crafterAccounts.LoadCompanyCraftersAsync(
+                var crafters = await crafterDirectory.LoadCompanyCraftersAsync(
                     ownership.CompanyId,
                     cancellationToken);
                 var characters = new List<CompanyCommissionApprovedCharacter>();
@@ -1260,7 +1244,7 @@ public static class CompanyCommissionEndpoints
         ProfileHostedTradeCompanyService companyService,
         CompanyHubService hubs,
         SqliteMembershipStore memberships,
-        LegacyCrafterAccountResolver crafterAccounts,
+        CompanyCrafterDirectory crafterDirectory,
         SqliteDiscordIdentityStore identities,
         DiscordClaimContactCommitter claimContacts,
         SqliteCompanyCommissionCapabilityStore capabilities,
@@ -1399,7 +1383,7 @@ public static class CompanyCommissionEndpoints
                 claim,
                 recordedClaim,
                 ownership.CompanyId,
-                crafterAccounts,
+                crafterDirectory,
                 memberships,
                 cancellationToken);
         }
@@ -1411,7 +1395,7 @@ public static class CompanyCommissionEndpoints
                 ownership.CompanyId,
                 account.ProfileId,
                 claim.ClaimantCharacter?.LodestoneCharacterId,
-                crafterAccounts,
+                crafterDirectory,
                 memberships,
                 cancellationToken);
             claim = BindClaimToAccount(
@@ -1496,7 +1480,6 @@ public static class CompanyCommissionEndpoints
         MembershipAccessResolver accessResolver,
         ProfileHostedTradeCompanyService companyService,
         SqliteMembershipStore memberships,
-        LegacyCrafterAccountResolver crafterAccounts,
         HostedCompanyCommissionService commissions,
         CancellationToken cancellationToken)
     {
@@ -1555,11 +1538,7 @@ public static class CompanyCommissionEndpoints
         var activeClaim = commission.ActiveClaim;
         var participantIsLive =
             activeClaim != null &&
-            await crafterAccounts.IsClaimOwnedByAccountAsync(
-                ownership.CompanyId,
-                activeClaim,
-                account.ProfileId,
-                cancellationToken) &&
+            ClaimOwnership.IsOwnedBy(activeClaim, account.ProfileId) &&
             commission.ParticipantGrant is { RevokedAtUtc: null } participant &&
             participant.ClaimId == activeClaim.ClaimId &&
             (!TradeOrderStatusWorkflow.IsArchived(snapshot.Order.Status) || settlementAfterDelivery) &&
@@ -2102,15 +2081,14 @@ public static class CompanyCommissionEndpoints
     // Rebuild the account-bound command with the evidence it committed with. The
     // crafter is never taken from the record, so a retry carrying a different
     // claimant character still fails as a changed command. Candidates are the forms a
-    // claim could have committed in: the host-derived character ID, the account's
-    // reused crafter as resolved for this retry, or (before the host owned the ID) the
-    // browser's own ID. Anything else replays as sent and the service reports the
-    // mismatch.
+    // claim could have committed in: the host-derived character ID, a company crafter
+    // record it reused, or (before the host owned the ID) the browser's own ID.
+    // Anything else replays as sent and the service reports the mismatch.
     private static async Task<ICompanyCommissionParticipantCommand> RebuildRecordedClaimAsync(
         ClaimCompanyCommissionCommand claim,
         RecordedCompanyCommissionCommand recorded,
         CompanyId companyId,
-        LegacyCrafterAccountResolver crafterAccounts,
+        CompanyCrafterDirectory crafterDirectory,
         SqliteMembershipStore memberships,
         CancellationToken cancellationToken)
     {
@@ -2132,24 +2110,30 @@ public static class CompanyCommissionEndpoints
             return derived;
         }
 
-        // Resolve the crafter the way the claim itself does. Claims committed before the
-        // exact-character resolver shipped were bound by the account resolver, so that
-        // result stays a candidate. Only a recorded-fingerprint match is ever returned.
+        // Resolve the crafter the way the claim itself does first. Earlier releases chose
+        // the reused record by other rules, so every live company record stays a
+        // candidate, this character's records first. Only a recorded-fingerprint match
+        // is ever returned, so a candidate can only reproduce what was committed.
         var (exact, _) = await ResolveExactClaimCrafterAsync(
             companyId,
             evidence.ProfileId,
             claim.ClaimantCharacter.LodestoneCharacterId,
-            crafterAccounts,
+            crafterDirectory,
             memberships,
             cancellationToken);
-        var accountReused = await crafterAccounts.ResolveClaimantCrafterIdAsync(
-            companyId,
-            evidence.ProfileId,
-            claim.ClaimantCharacter.LodestoneCharacterId,
-            cancellationToken);
+        var lodestone = SqliteMembershipStore.NormalizeApprovalLodestoneId(
+            claim.ClaimantCharacter.LodestoneCharacterId);
+        var records = (await crafterDirectory.LoadCompanyCraftersAsync(companyId, cancellationToken))
+            .OrderBy(row => string.Equals(
+                SqliteMembershipStore.NormalizeApprovalLodestoneId(row.Crafter.LodestoneCharacterId),
+                lodestone,
+                StringComparison.Ordinal) ? 0 : 1)
+            .ThenBy(row => row.Crafter.CreatedAtUtc)
+            .ThenBy(row => row.Crafter.Id)
+            .Select(row => (Guid?)row.Crafter.Id);
         // The claim may have been confirmed after it committed, so the current claim
         // cannot say which form was recorded; accept whichever form matches.
-        foreach (var reused in new[] { exact, accountReused }.Where(id => id.HasValue).Distinct())
+        foreach (var reused in new[] { exact }.Concat(records).Where(id => id.HasValue).Distinct())
         {
             foreach (var confirmed in new[] { false, true })
             {
@@ -2172,14 +2156,14 @@ public static class CompanyCommissionEndpoints
 
     // Decides which crafter record a claim names and whether it skips identity review.
     // Only a commissioner's active approval of exactly this company, account and
-    // Lodestone character clears identity; crafter bindings only steer which record is
-    // reused so one person keeps one crafter. A character approved for a different
+    // Lodestone character clears identity; otherwise the oldest record for the character
+    // is reused so one person keeps one crafter. A character approved for a different
     // account reuses nothing, so the claim goes to review on a fresh record.
     private static async Task<(Guid? CrafterId, bool Confirmed)> ResolveExactClaimCrafterAsync(
         CompanyId companyId,
         Guid accountProfileId,
         string? lodestoneCharacterId,
-        LegacyCrafterAccountResolver crafters,
+        CompanyCrafterDirectory crafters,
         SqliteMembershipStore memberships,
         CancellationToken cancellationToken)
     {
@@ -2198,17 +2182,12 @@ public static class CompanyCommissionEndpoints
         }
 
         var companyCrafters = await crafters.LoadCompanyCraftersAsync(companyId, cancellationToken);
-        var bindings = await memberships.LoadCrafterBindingsAsync(companyId, cancellationToken);
         var match = companyCrafters
             .Where(row => string.Equals(
                 SqliteMembershipStore.NormalizeApprovalLodestoneId(row.Crafter.LodestoneCharacterId),
                 lodestone,
                 StringComparison.Ordinal))
-            .Where(row => !bindings.Any(binding => binding.LegacyCrafterId == row.Crafter.Id &&
-                binding.AccountProfileId != accountProfileId))
-            .OrderByDescending(row => bindings.Any(binding =>
-                binding.LegacyCrafterId == row.Crafter.Id && binding.AccountProfileId == accountProfileId))
-            .ThenBy(row => row.Crafter.CreatedAtUtc)
+            .OrderBy(row => row.Crafter.CreatedAtUtc)
             .ThenBy(row => row.Crafter.Id)
             .FirstOrDefault();
         if (approval == null)
