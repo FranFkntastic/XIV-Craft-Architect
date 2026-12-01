@@ -42,7 +42,7 @@ public partial class TradeOrders
 
         var query = _orderSearchText.Trim();
         return order.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            FormatAssignedCrafter(order).Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            FormatOrderCrafter(order).Contains(query, StringComparison.OrdinalIgnoreCase) ||
             (order.CompanyCommission == null
                 ? FormatStatus(order.Status)
                 : FormatWorkbenchStatus(order))
@@ -193,7 +193,7 @@ public partial class TradeOrders
             return "Saved order identity";
         }
 
-        return $"{FormatAssignedCrafter(order)} - {order.CommissionedAtUtc.ToLocalTime():yyyy-MM-dd}";
+        return $"{FormatOrderCrafter(order)} - {order.CommissionedAtUtc.ToLocalTime():yyyy-MM-dd}";
     }
 
     private string FormatRailStatusChip(TradeOrder order)
@@ -484,6 +484,7 @@ public partial class TradeOrders
         }
         _selectedOrderPlanRestoreError = null;
         _selectedOrder = order;
+        ReplaceRailOrderWithHostedProjection(order);
         _selectedOrderProjectionRevision = HostedOrders.Get(order.Id)?.ObjectRevision;
         _pendingSelectedOrderProjection = null;
         _pendingImport = null;
@@ -513,6 +514,28 @@ public partial class TradeOrders
         AppState.SelectTradeOrder(order.Id);
         PersistSelectedOrderInNavigation(order.Id);
         ScheduleSelectedOrderPlanRestoration();
+    }
+
+    /// <summary>
+    /// When a company commission is selected from its hosted projection, swap that projection into
+    /// the rail list so the rail cannot keep rendering a stale local copy. Only the exact hosted
+    /// instance is adopted; derived work packages (terms revision) never reach the rail.
+    /// </summary>
+    private void ReplaceRailOrderWithHostedProjection(TradeOrder order)
+    {
+        if (order.CompanyCommission == null ||
+            HostedOrders.Get(order.Id) is not { Deleted: false, Order: not null } hosted ||
+            (!ReferenceEquals(order, hosted.OwnerProjection?.Order) &&
+             !ReferenceEquals(order, hosted.Order)))
+        {
+            return;
+        }
+
+        var index = _orders.FindIndex(item => item.Id == order.Id);
+        if (index >= 0 && !ReferenceEquals(_orders[index], order))
+        {
+            _orders[index] = order;
+        }
     }
 
     private void ScheduleSelectedCommissionOwnerRefresh(TradeOrder order)

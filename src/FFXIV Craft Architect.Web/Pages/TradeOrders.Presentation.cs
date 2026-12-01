@@ -127,6 +127,7 @@ public partial class TradeOrders
 
     private TradeOrderPaymentCopyContext CreateOrderPaymentCopyContext(TradeOrder order)
     {
+        var crafterLabel = FormatOrderCrafter(order);
         var canonicalTerms = (_selectedOrder?.Id == order.Id ? SelectedCanonicalCommission : null)
             ?.CurrentTerms ?? order.CompanyCommission?.CurrentTerms;
         if (_selectedOrder?.Id == order.Id && IsEditingCommissionTermsRevision)
@@ -151,7 +152,7 @@ public partial class TradeOrders
             GetOrderEffectivePaymentPolicy(order));
         return new TradeOrderPaymentCopyContext(
             order.Title,
-            FormatAssignedCrafter(order),
+            crafterLabel,
             GetOrderRootItems(order)
                 .Select(item => new TradeOrderPaymentOutput(item.Name, item.Quantity, item.MustBeHq))
                 .ToArray(),

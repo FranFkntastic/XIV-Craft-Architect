@@ -739,6 +739,24 @@ public partial class TradeOrders
         return (order.PaymentSchedule, order.CustomPaymentTerms);
     }
 
+    // Posted publicly (Discord), so it follows the canonical claim but never exposes
+    // internal identity-review wording to contractors.
+    private static string FormatCommissionBriefStatus(TradeCompanyCommission commission) =>
+        commission.ActiveClaim == null
+            ? "Open for assignment"
+            : commission.Gates.Identity.State == CompanyCommissionClearanceState.Pending
+                ? "Claimed"
+                : "Assigned";
+
+    private string FormatCommissionBriefAssignment(
+        TradeOrder order,
+        TradeCompanyCommission commission) =>
+        commission.ActiveClaim == null
+            ? "Contact operator"
+            : commission.Gates.Identity.State == CompanyCommissionClearanceState.Pending
+                ? "Claim being finalized"
+                : FormatCanonicalCommissionCrafter(order, commission);
+
     private CommissionBriefDocument BuildCanonicalCommissionBrief(
         TradeOrder order,
         TradeCompanyCommission commission)
@@ -749,10 +767,8 @@ public partial class TradeOrders
             IsTestFixture = commission.PublicMetadata.IsTestFixture,
             CompanyName = _companyProfile?.Name ?? "FFXIV Trade Company",
             Title = order.Title,
-            StatusLabel = order.AssignedCrafterId.HasValue ? "Assigned" : "Open for assignment",
-            AssignmentLabel = order.AssignedCrafterId.HasValue
-                ? FormatAssignedCrafter(order)
-                : "Contact operator",
+            StatusLabel = FormatCommissionBriefStatus(commission),
+            AssignmentLabel = FormatCommissionBriefAssignment(order, commission),
             Reference = commission.Reference,
             Contact = terms.ContactInstructions,
             DeliveryInstructions = terms.DeliveryInstructions,
