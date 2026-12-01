@@ -1672,54 +1672,6 @@ public sealed partial class SqliteMembershipStore(
                     PRIMARY KEY(company_id, account_profile_id, commission_id)
                 );
 
-                CREATE TABLE IF NOT EXISTS company_crafter_account_bindings (
-                    company_id TEXT NOT NULL,
-                    legacy_crafter_id TEXT NOT NULL,
-                    account_profile_id TEXT NOT NULL,
-                    evidence_kind TEXT NOT NULL CHECK(evidence_kind IN ('committed_discord_claim', 'operator_confirmed', 'confirmed_claim_reuse')),
-                    actor_profile_id TEXT NULL,
-                    created_at_utc TEXT NOT NULL,
-                    updated_at_utc TEXT NOT NULL,
-                    PRIMARY KEY(company_id, legacy_crafter_id)
-                );
-
-                CREATE INDEX IF NOT EXISTS ix_company_crafter_bindings_account
-                    ON company_crafter_account_bindings(company_id, account_profile_id);
-
-                CREATE TABLE IF NOT EXISTS company_crafter_account_binding_events (
-                    event_id TEXT PRIMARY KEY,
-                    company_id TEXT NOT NULL,
-                    legacy_crafter_id TEXT NOT NULL,
-                    account_profile_id TEXT NOT NULL,
-                    action TEXT NOT NULL CHECK(action IN ('bound', 'unbound')),
-                    evidence_kind TEXT NOT NULL,
-                    actor_profile_id TEXT NULL,
-                    created_at_utc TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS ix_company_crafter_binding_events
-                    ON company_crafter_account_binding_events(company_id, legacy_crafter_id, created_at_utc);
-
-                CREATE TABLE IF NOT EXISTS company_crafter_account_binding_suppressions (
-                    company_id TEXT NOT NULL,
-                    legacy_crafter_id TEXT NOT NULL,
-                    actor_profile_id TEXT NOT NULL,
-                    created_at_utc TEXT NOT NULL,
-                    PRIMARY KEY(company_id, legacy_crafter_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS company_crafter_merge_receipts (
-                    company_id TEXT NOT NULL,
-                    loser_crafter_id TEXT NOT NULL,
-                    survivor_crafter_id TEXT NOT NULL,
-                    lodestone_character_id TEXT NOT NULL,
-                    account_profile_id TEXT NULL,
-                    loser_payload_json TEXT NOT NULL,
-                    details_json TEXT NOT NULL,
-                    merged_at_utc TEXT NOT NULL,
-                    PRIMARY KEY(company_id, loser_crafter_id)
-                );
-
                 CREATE TABLE IF NOT EXISTS account_commission_claims (
                     account_profile_id TEXT NOT NULL,
                     company_id TEXT NOT NULL,
@@ -1779,7 +1731,7 @@ public sealed partial class SqliteMembershipStore(
                 "commission_revision",
                 "INTEGER NULL",
                 cancellationToken);
-            await WidenCrafterBindingEvidenceAsync(connection, cancellationToken);
+            await DropRetiredCrafterLinkTablesAsync(connection, cancellationToken);
             await EnsureCharacterApprovalSchemaAsync(connection, cancellationToken);
             foreach (var column in new[]
                      {
@@ -1827,53 +1779,37 @@ public sealed partial class SqliteMembershipStore(
         }
     }
 
-    // Databases created before confirmation-derived bindings carry a CHECK that rejects
-    // the new evidence kind. SQLite cannot alter a CHECK, so the table is rebuilt once,
-    // in one transaction, keeping every row.
-    private static async Task WidenCrafterBindingEvidenceAsync(
+    // Crafter-to-account links were replaced by character approvals. Hosts created before
+    // that still carry the old tables; they are dropped together, in one transaction, so a
+    // failure leaves every table in place and names the one that could not be removed.
+    private static readonly string[] RetiredCrafterLinkTables =
+    [
+        "company_crafter_account_bindings",
+        "company_crafter_account_binding_events",
+        "company_crafter_account_binding_suppressions",
+        "company_crafter_merge_receipts"
+    ];
+
+    private static async Task DropRetiredCrafterLinkTablesAsync(
         SqliteConnection connection,
         CancellationToken cancellationToken)
     {
-        await using (var check = connection.CreateCommand())
-        {
-            check.CommandText = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'company_crafter_account_bindings';";
-            if (await check.ExecuteScalarAsync(cancellationToken) is not string sql ||
-                sql.Contains("confirmed_claim_reuse", StringComparison.Ordinal))
-            {
-                return;
-            }
-        }
-
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
-        await using (var rebuild = connection.CreateCommand())
+        foreach (var table in RetiredCrafterLinkTables)
         {
-            rebuild.Transaction = transaction;
-            rebuild.CommandText = """
-                CREATE TABLE company_crafter_account_bindings_widened (
-                    company_id TEXT NOT NULL,
-                    legacy_crafter_id TEXT NOT NULL,
-                    account_profile_id TEXT NOT NULL,
-                    evidence_kind TEXT NOT NULL CHECK(evidence_kind IN ('committed_discord_claim', 'operator_confirmed', 'confirmed_claim_reuse')),
-                    actor_profile_id TEXT NULL,
-                    created_at_utc TEXT NOT NULL,
-                    updated_at_utc TEXT NOT NULL,
-                    PRIMARY KEY(company_id, legacy_crafter_id)
-                );
-
-                INSERT INTO company_crafter_account_bindings_widened (
-                    company_id, legacy_crafter_id, account_profile_id, evidence_kind,
-                    actor_profile_id, created_at_utc, updated_at_utc)
-                SELECT company_id, legacy_crafter_id, account_profile_id, evidence_kind,
-                       actor_profile_id, created_at_utc, updated_at_utc
-                FROM company_crafter_account_bindings;
-
-                DROP TABLE company_crafter_account_bindings;
-                ALTER TABLE company_crafter_account_bindings_widened RENAME TO company_crafter_account_bindings;
-
-                CREATE INDEX IF NOT EXISTS ix_company_crafter_bindings_account
-                    ON company_crafter_account_bindings(company_id, account_profile_id);
-                """;
-            await rebuild.ExecuteNonQueryAsync(cancellationToken);
+            await using var drop = connection.CreateCommand();
+            drop.Transaction = transaction;
+            drop.CommandText = $"DROP TABLE IF EXISTS {table};";
+            try
+            {
+                await drop.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch (SqliteException exception)
+            {
+                throw new InvalidOperationException(
+                    $"The memberships database could not remove the retired table '{table}'.",
+                    exception);
+            }
         }
         await transaction.CommitAsync(cancellationToken);
     }

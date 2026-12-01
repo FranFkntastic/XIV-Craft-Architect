@@ -11,11 +11,128 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace FFXIV_Craft_Architect.ContractTests;
 
 public sealed class MembershipContractTests
 {
+    // Hosts that predate character approvals still carry the crafter-link tables. A bad
+    // drop would take every existing host down at startup, and a fresh database never
+    // exercises it.
+    [Fact]
+    public async Task RetiredCrafterLinkTablesAreDroppedWithoutTouchingMembershipData()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"craft-architect-retired-crafter-links-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            var options = new TradeMembershipOptions { DatabasePath = Path.Combine(root, "memberships.db") };
+            SqliteMembershipStore OpenStore() => new(
+                options,
+                TimeProvider.System,
+                NullLogger<SqliteMembershipStore>.Instance);
+            var companyId = new CompanyId(Guid.NewGuid());
+            var owner = Guid.NewGuid();
+            var crafter = Guid.NewGuid();
+            var seeding = OpenStore();
+            await seeding.EnsureFounderAsync(companyId, owner);
+            Assert.Equal(
+                CharacterApprovalMutationStatus.Applied,
+                (await seeding.RecordCharacterApprovalAsync(
+                    companyId,
+                    owner,
+                    "10000001",
+                    crafter,
+                    "company-grant:test",
+                    CharacterApprovalSource.CommissionerConfirmation)).Status);
+
+            await using (var connection = new SqliteConnection($"Data Source={options.DatabasePath};Pooling=False"))
+            {
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = """
+                    CREATE TABLE company_crafter_account_bindings (
+                        company_id TEXT NOT NULL,
+                        legacy_crafter_id TEXT NOT NULL,
+                        account_profile_id TEXT NOT NULL,
+                        evidence_kind TEXT NOT NULL CHECK(evidence_kind IN ('committed_discord_claim', 'operator_confirmed', 'confirmed_claim_reuse')),
+                        actor_profile_id TEXT NULL,
+                        created_at_utc TEXT NOT NULL,
+                        updated_at_utc TEXT NOT NULL,
+                        PRIMARY KEY(company_id, legacy_crafter_id)
+                    );
+                    CREATE INDEX ix_company_crafter_bindings_account
+                        ON company_crafter_account_bindings(company_id, account_profile_id);
+                    CREATE TABLE company_crafter_account_binding_events (
+                        event_id TEXT PRIMARY KEY,
+                        company_id TEXT NOT NULL,
+                        legacy_crafter_id TEXT NOT NULL,
+                        account_profile_id TEXT NOT NULL,
+                        action TEXT NOT NULL CHECK(action IN ('bound', 'unbound')),
+                        evidence_kind TEXT NOT NULL,
+                        actor_profile_id TEXT NULL,
+                        created_at_utc TEXT NOT NULL
+                    );
+                    CREATE INDEX ix_company_crafter_binding_events
+                        ON company_crafter_account_binding_events(company_id, legacy_crafter_id, created_at_utc);
+                    CREATE TABLE company_crafter_account_binding_suppressions (
+                        company_id TEXT NOT NULL,
+                        legacy_crafter_id TEXT NOT NULL,
+                        actor_profile_id TEXT NOT NULL,
+                        created_at_utc TEXT NOT NULL,
+                        PRIMARY KEY(company_id, legacy_crafter_id)
+                    );
+                    CREATE TABLE company_crafter_merge_receipts (
+                        company_id TEXT NOT NULL,
+                        loser_crafter_id TEXT NOT NULL,
+                        survivor_crafter_id TEXT NOT NULL,
+                        lodestone_character_id TEXT NOT NULL,
+                        account_profile_id TEXT NULL,
+                        loser_payload_json TEXT NOT NULL,
+                        details_json TEXT NOT NULL,
+                        merged_at_utc TEXT NOT NULL,
+                        PRIMARY KEY(company_id, loser_crafter_id)
+                    );
+                    INSERT INTO company_crafter_account_bindings VALUES ($company, $crafter, $owner, 'operator_confirmed', $owner, $now, $now);
+                    INSERT INTO company_crafter_account_binding_events VALUES ($event, $company, $crafter, $owner, 'bound', 'operator_confirmed', $owner, $now);
+                    INSERT INTO company_crafter_account_binding_suppressions VALUES ($company, $other, $owner, $now);
+                    INSERT INTO company_crafter_merge_receipts VALUES ($company, $other, $crafter, '10000001', $owner, '{}', '{}', $now);
+                    """;
+                command.Parameters.AddWithValue("$company", companyId.ToString());
+                command.Parameters.AddWithValue("$crafter", crafter.ToString("D"));
+                command.Parameters.AddWithValue("$other", Guid.NewGuid().ToString("D"));
+                command.Parameters.AddWithValue("$owner", owner.ToString("D"));
+                command.Parameters.AddWithValue("$event", Guid.NewGuid().ToString("D"));
+                command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+                await command.ExecuteNonQueryAsync();
+            }
+
+            // A fresh store instance re-runs the schema path, as a host restart does.
+            for (var start = 0; start < 2; start++)
+            {
+                var store = OpenStore();
+                Assert.Equal(MembershipState.Active, (await store.LoadAsync(companyId, owner))?.State);
+                Assert.Equal(crafter, Assert.Single(await store.LoadActiveCharacterApprovalsAsync(companyId)).CrafterId);
+
+                await using var connection = new SqliteConnection($"Data Source={options.DatabasePath};Pooling=False");
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = """
+                    SELECT count(*) FROM sqlite_master
+                    WHERE name LIKE 'company_crafter_account_binding%'
+                       OR name LIKE 'company_crafter_merge_receipts%'
+                       OR name LIKE 'ix_company_crafter_binding%';
+                    """;
+                Assert.Equal(0L, await command.ExecuteScalarAsync());
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task PublicInvitationPreviewEncodesCompanyAndConcealsDeadInvitations()
     {

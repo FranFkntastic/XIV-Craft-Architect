@@ -8,8 +8,6 @@ public sealed record CompanyMembershipFootprint(
     int Memberships,
     int OpenMemberships,
     int OpenInvitations,
-    int CrafterBindings,
-    int BindingSuppressions,
     int CommissionAttentionRows,
     bool AlreadyRetired,
     int CharacterApprovals);
@@ -17,8 +15,6 @@ public sealed record CompanyMembershipFootprint(
 public sealed record CompanyMembershipRetirementResult(
     int MembershipsRevoked,
     int InvitationsRevoked,
-    int BindingsRemoved,
-    int SuppressionsRemoved,
     int AttentionRowsRemoved,
     int ApprovalsRevoked);
 
@@ -36,16 +32,14 @@ public sealed partial class SqliteMembershipStore
             await CountAsync(connection, "SELECT count(*) FROM company_memberships WHERE company_id = $companyId;", id, cancellationToken),
             await CountAsync(connection, "SELECT count(*) FROM company_memberships WHERE company_id = $companyId AND state IN ('pending', 'active');", id, cancellationToken),
             await CountAsync(connection, "SELECT count(*) FROM company_membership_invitations WHERE company_id = $companyId AND revoked_at_utc IS NULL AND consumed_at_utc IS NULL;", id, cancellationToken),
-            await CountAsync(connection, "SELECT count(*) FROM company_crafter_account_bindings WHERE company_id = $companyId;", id, cancellationToken),
-            await CountAsync(connection, "SELECT count(*) FROM company_crafter_account_binding_suppressions WHERE company_id = $companyId;", id, cancellationToken),
             await CountAsync(connection, "SELECT count(*) FROM membership_commission_attention WHERE company_id = $companyId;", id, cancellationToken),
             await CountAsync(connection, "SELECT count(*) FROM company_retirement_receipts WHERE company_id = $companyId;", id, cancellationToken) > 0,
             await CountAsync(connection, "SELECT count(*) FROM company_character_approvals WHERE company_id = $companyId AND revoked_at_utc IS NULL;", id, cancellationToken));
     }
 
     // Closes every membership-side door into a retired company: memberships are
-    // revoked, open invitations revoked, crafter bindings unbound, character approvals
-    // revoked (kept as history), and the receipt recorded. Events are written so the audit trail explains each change.
+    // revoked, open invitations revoked, character approvals revoked (kept as
+    // history), and the receipt recorded. Events are written so the audit trail explains each change.
     public async Task<CompanyMembershipRetirementResult> RetireCompanyAsync(
         CompanyId companyId,
         Guid actorProfileId,
@@ -141,41 +135,6 @@ public sealed partial class SqliteMembershipStore
                 ("$invitation", invitation));
         }
 
-        var bindings = new List<(string Crafter, string Account, string Evidence)>();
-        await using (var select = connection.CreateCommand())
-        {
-            select.Transaction = transaction;
-            select.CommandText = """
-                SELECT legacy_crafter_id, account_profile_id, evidence_kind
-                FROM company_crafter_account_bindings WHERE company_id = $companyId;
-                """;
-            select.Parameters.AddWithValue("$companyId", id);
-            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                bindings.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
-            }
-        }
-
-        foreach (var binding in bindings)
-        {
-            await ExecuteAsync(
-                """
-                INSERT INTO company_crafter_account_binding_events (
-                    event_id, company_id, legacy_crafter_id, account_profile_id,
-                    action, evidence_kind, actor_profile_id, created_at_utc)
-                VALUES ($eventId, $companyId, $crafter, $account, 'unbound', $evidence, $actor, $now);
-                """,
-                ("$eventId", Guid.NewGuid().ToString("D")),
-                ("$crafter", binding.Crafter),
-                ("$account", binding.Account),
-                ("$evidence", binding.Evidence));
-        }
-
-        var bindingsRemoved = await ExecuteAsync(
-            "DELETE FROM company_crafter_account_bindings WHERE company_id = $companyId;");
-        var suppressionsRemoved = await ExecuteAsync(
-            "DELETE FROM company_crafter_account_binding_suppressions WHERE company_id = $companyId;");
         var attentionRemoved = await ExecuteAsync(
             "DELETE FROM membership_commission_attention WHERE company_id = $companyId;");
         var approvalsRevoked = await ExecuteAsync(
@@ -197,8 +156,6 @@ public sealed partial class SqliteMembershipStore
         return new CompanyMembershipRetirementResult(
             openMemberships.Count,
             openInvitations.Count,
-            bindingsRemoved,
-            suppressionsRemoved,
             attentionRemoved,
             approvalsRevoked);
 
