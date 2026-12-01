@@ -28,9 +28,7 @@ public sealed class TradeOrderDraftFactory
             ? CreateSuggestedTitle(rootItems)
             : request.Title.Trim();
         var orderId = Guid.NewGuid();
-        var status = request.AssignedCrafterId.HasValue
-            ? TradeOrderStatus.Assigned
-            : TradeOrderStatus.ReadyToAssign;
+        const TradeOrderStatus status = TradeOrderStatus.ReadyToAssign;
         var history = new List<TradeOrderHistoryEvent>
         {
             new()
@@ -45,21 +43,6 @@ public sealed class TradeOrderDraftFactory
             }
         };
 
-        if (request.AssignedCrafterId.HasValue)
-        {
-            history.Add(new TradeOrderHistoryEvent
-            {
-                Id = Guid.NewGuid(),
-                CompanyProfileId = request.CompanyProfileId,
-                OrderId = orderId,
-                Kind = TradeOrderHistoryEventKind.Assigned,
-                Note = "Assigned during order creation.",
-                CrafterId = request.AssignedCrafterId,
-                ToStatus = status,
-                CreatedAtUtc = request.CreatedAtUtc
-            });
-        }
-
         var order = new TradeOrder
         {
             Id = orderId,
@@ -67,7 +50,6 @@ public sealed class TradeOrderDraftFactory
             CompanyProfileId = request.CompanyProfileId,
             Title = title,
             Status = status,
-            AssignedCrafterId = request.AssignedCrafterId,
             CommissionedAtUtc = request.CreatedAtUtc,
             CreatedAtUtc = request.CreatedAtUtc,
             UpdatedAtUtc = request.CreatedAtUtc,
@@ -117,13 +99,10 @@ public sealed class TradeOrderDraftFactory
             ? TradeRequestedOrderWorkflow.CreateSuggestedTitle(requestedOutputs)
             : request.Title.Trim();
         var orderId = Guid.NewGuid();
-        var status = request.AssignedCrafterId.HasValue
-            ? TradeOrderStatus.Assigned
-            : TradeOrderStatus.ReadyToAssign;
+        const TradeOrderStatus status = TradeOrderStatus.ReadyToAssign;
         var history = CreateInitialHistory(
             request.CompanyProfileId,
             orderId,
-            request.AssignedCrafterId,
             status,
             "Created from requested outputs.",
             request.CreatedAtUtc);
@@ -135,7 +114,6 @@ public sealed class TradeOrderDraftFactory
             CompanyProfileId = request.CompanyProfileId,
             Title = title,
             Status = status,
-            AssignedCrafterId = request.AssignedCrafterId,
             CommissionedAtUtc = request.CreatedAtUtc,
             CreatedAtUtc = request.CreatedAtUtc,
             UpdatedAtUtc = request.CreatedAtUtc,
@@ -293,7 +271,6 @@ public sealed class TradeOrderDraftFactory
                 : null;
         return CreateSeededOrder(
             source.CompanyProfileId,
-            assignedCrafterId: null,
             title,
             source.Notes,
             schedule,
@@ -308,7 +285,6 @@ public sealed class TradeOrderDraftFactory
 
     private static TradeOrder CreateSeededOrder(
         Guid companyProfileId,
-        Guid? assignedCrafterId,
         string title,
         string? notes,
         CompanyCommissionPaymentSchedule paymentSchedule,
@@ -321,9 +297,7 @@ public sealed class TradeOrderDraftFactory
         DateTime createdAtUtc)
     {
         var orderId = Guid.NewGuid();
-        var status = assignedCrafterId.HasValue
-            ? TradeOrderStatus.Assigned
-            : TradeOrderStatus.ReadyToAssign;
+        const TradeOrderStatus status = TradeOrderStatus.ReadyToAssign;
         return new TradeOrder
         {
             Id = orderId,
@@ -331,7 +305,6 @@ public sealed class TradeOrderDraftFactory
             CompanyProfileId = companyProfileId,
             Title = title.Trim(),
             Status = status,
-            AssignedCrafterId = assignedCrafterId,
             CommissionedAtUtc = createdAtUtc,
             CreatedAtUtc = createdAtUtc,
             UpdatedAtUtc = createdAtUtc,
@@ -357,7 +330,6 @@ public sealed class TradeOrderDraftFactory
             History = CreateInitialHistory(
                 companyProfileId,
                 orderId,
-                assignedCrafterId,
                 status,
                 createdNote,
                 createdAtUtc)
@@ -389,13 +361,12 @@ public sealed class TradeOrderDraftFactory
     private static IReadOnlyList<TradeOrderHistoryEvent> CreateInitialHistory(
         Guid companyProfileId,
         Guid orderId,
-        Guid? assignedCrafterId,
         TradeOrderStatus status,
         string createdNote,
         DateTime createdAtUtc)
     {
-        var history = new List<TradeOrderHistoryEvent>
-        {
+        return
+        [
             new()
             {
                 Id = Guid.NewGuid(),
@@ -406,24 +377,7 @@ public sealed class TradeOrderDraftFactory
                 ToStatus = status,
                 CreatedAtUtc = createdAtUtc
             }
-        };
-
-        if (assignedCrafterId.HasValue)
-        {
-            history.Add(new TradeOrderHistoryEvent
-            {
-                Id = Guid.NewGuid(),
-                CompanyProfileId = companyProfileId,
-                OrderId = orderId,
-                Kind = TradeOrderHistoryEventKind.Assigned,
-                Note = "Assigned during order creation.",
-                CrafterId = assignedCrafterId,
-                ToStatus = status,
-                CreatedAtUtc = createdAtUtc
-            });
-        }
-
-        return history;
+        ];
     }
 
     private static string? NormalizeOptionalText(string? value)
@@ -435,13 +389,11 @@ public sealed class TradeOrderDraftFactory
 public sealed record TradeOrderCreateRequest(
     WorkerTradeProjection Source,
     Guid CompanyProfileId,
-    Guid? AssignedCrafterId,
     string? Title,
     DateTime CreatedAtUtc);
 
 public sealed record TradeRequestedOrderCreateRequest(
     Guid CompanyProfileId,
-    Guid? AssignedCrafterId,
     string? Title,
     IReadOnlyList<TradeRequestedOrderOutput> Outputs,
     string DataCenter,

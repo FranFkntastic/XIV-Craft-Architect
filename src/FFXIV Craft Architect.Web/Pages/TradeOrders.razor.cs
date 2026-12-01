@@ -106,7 +106,6 @@ public partial class TradeOrders
     private bool _isSavingSelectedOrderOutputs;
     private bool _isChangingProcurementSource;
     private string _detailTitle = string.Empty;
-    private Guid? _detailCrafterId;
     private TradeOrderStatus _detailStatus;
     private string? _detailNotes;
     private CompanyCommissionPaymentSchedule _selectedOrderPaymentSchedule =
@@ -156,27 +155,6 @@ public partial class TradeOrders
         new(nameof(CompanyCommissionPaymentSchedule.OnDelivery), "Payment on delivery"),
         new(nameof(CompanyCommissionPaymentSchedule.Custom), "Custom timing")
     ];
-
-    private string DetailStatusValue
-    {
-        get => _detailStatus.ToString();
-        set
-        {
-            if (Enum.TryParse<TradeOrderStatus>(value, out var status))
-            {
-                _detailStatus = status;
-            }
-        }
-    }
-
-    private IReadOnlyList<CompactSelectOption> GetActiveStatusOptions() =>
-        TradeOrderStatusWorkflow.ActiveStatuses
-            .Where(status => status != TradeOrderStatus.Draft)
-            .Select(status => new CompactSelectOption(status.ToString(), FormatStatus(status)))
-            .ToArray();
-
-    private static Guid? ParseNullableGuid(string value) =>
-        Guid.TryParse(value, out var parsed) ? parsed : null;
 
     private Task SetSelectedOrderPaymentScheduleValueAsync(string value) =>
         Enum.TryParse<CompanyCommissionPaymentSchedule>(value, out var schedule)
@@ -635,7 +613,6 @@ public partial class TradeOrders
     private bool HasSelectedOrderDetailChanges() =>
         _selectedOrder != null &&
         (!string.Equals(_detailTitle.Trim(), _selectedOrder.Title, StringComparison.Ordinal) ||
-         _detailCrafterId != _selectedOrder.AssignedCrafterId ||
          _detailStatus != _selectedOrder.Status ||
          !string.Equals(_detailNotes, _selectedOrder.Notes, StringComparison.Ordinal));
 
@@ -727,7 +704,6 @@ public partial class TradeOrders
         var result = TradeOrderDraftFactory.CreateFromCurrentPlan(new TradeOrderCreateRequest(
             source,
             _companyProfile.Id,
-            null,
             null,
             DateTime.UtcNow));
         if (!result.CanCreate || result.Order == null)

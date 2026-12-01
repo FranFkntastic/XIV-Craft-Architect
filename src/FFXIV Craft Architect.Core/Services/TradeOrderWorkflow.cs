@@ -328,45 +328,6 @@ public static class TradeOrderWorkflow
         return true;
     }
 
-    public static bool AppendAssignmentHistory(
-        TradeOrder order,
-        Guid? previousCrafterId,
-        Guid? newCrafterId,
-        string? newCrafterDisplayName,
-        DateTime createdAtUtc)
-    {
-        ArgumentNullException.ThrowIfNull(order);
-
-        if (previousCrafterId == newCrafterId)
-        {
-            return false;
-        }
-
-        var crafterName = newCrafterId.HasValue
-            ? string.IsNullOrWhiteSpace(newCrafterDisplayName) ? "unknown crafter" : newCrafterDisplayName.Trim()
-            : "unassigned";
-        AppendHistory(order, new TradeOrderHistoryEvent
-        {
-            Id = Guid.NewGuid(),
-            CompanyProfileId = order.CompanyProfileId,
-            OrderId = order.Id,
-            Kind = TradeOrderHistoryEventKind.Assigned,
-            Note = newCrafterId.HasValue ? $"Assigned to {crafterName}." : "Assignment cleared.",
-            CrafterId = newCrafterId,
-            CreatedAtUtc = createdAtUtc
-        });
-        return true;
-    }
-
-    public static TradeOrderStatus ResolveStatusForAssignment(
-        TradeOrderStatus requestedStatus,
-        Guid? assignedCrafterId)
-    {
-        return assignedCrafterId.HasValue && requestedStatus == TradeOrderStatus.ReadyToAssign
-            ? TradeOrderStatus.Assigned
-            : requestedStatus;
-    }
-
     public static void AppendPricingEvidenceHistory(
         TradeOrder order,
         int materialCount,

@@ -498,7 +498,6 @@ public partial class TradeOrders
             }
         }
         _detailTitle = order.Title;
-        _detailCrafterId = order.AssignedCrafterId;
         _detailStatus = order.Status;
         _detailNotes = order.Notes;
         var paymentTiming = order.CompanyCommission?.CurrentTerms.Payment;

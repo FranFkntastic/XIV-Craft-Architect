@@ -247,29 +247,14 @@ public partial class TradeOrders
             return;
         }
 
-        var resolvedStatus = TradeOrderWorkflow.ResolveStatusForAssignment(_detailStatus, _detailCrafterId);
-        if (!_detailCrafterId.HasValue && resolvedStatus == TradeOrderStatus.Assigned)
-        {
-            Snackbar.Add("Change status to Ready to Assign before clearing this assignment.", Severity.Warning);
-            return;
-        }
-        else if (!_detailCrafterId.HasValue && (resolvedStatus == TradeOrderStatus.InProgress || resolvedStatus == TradeOrderStatus.AwaitingDelivery))
-        {
-            Snackbar.Add("Assign a crafter before using this status.", Severity.Warning);
-            return;
-        }
-
         var previousStatus = _selectedOrder.Status;
-        var previousCrafterId = _selectedOrder.AssignedCrafterId;
         var orderId = _selectedOrder.Id;
         var orderToSave = TradeOrderWorkflow.CopyOrder(_selectedOrder);
         orderToSave.Title = title;
-        orderToSave.AssignedCrafterId = _detailCrafterId;
-        orderToSave.Status = resolvedStatus;
+        orderToSave.Status = _detailStatus;
         orderToSave.Notes = _detailNotes;
         orderToSave.UpdatedAtUtc = DateTime.UtcNow;
-        AddHistoryIfAssignmentChanged(orderToSave, previousCrafterId, _detailCrafterId);
-        TradeOrderWorkflow.AppendStatusHistory(orderToSave, previousStatus, resolvedStatus, "Status changed from detail panel.", DateTime.UtcNow);
+        TradeOrderWorkflow.AppendStatusHistory(orderToSave, previousStatus, _detailStatus, "Status changed from detail panel.", DateTime.UtcNow);
         var saved = await SaveOrderAndNotifyAsync(orderToSave);
         if (!saved)
         {
